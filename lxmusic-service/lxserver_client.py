@@ -381,6 +381,15 @@ def map_lxserver_song(song: dict, fallback_source: str = "") -> dict:
     return item
 
 
+def _catalog_artist_count(*values: Any) -> int | None:
+    for value in values:
+        if type(value) is int and value >= 0:
+            return value
+        if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 10:
+            return int(value)
+    return None
+
+
 def normalize_catalog_artist(row: dict, source: str) -> dict | None:
     """lxserver 歌手搜索/详情行 → 统一歌手对象。"""
     src = normalize_source(source or row.get("source"))
@@ -398,8 +407,8 @@ def normalize_catalog_artist(row: dict, source: str) -> dict | None:
         "name": name,
         "pic_url": str(row.get("picUrl") or row.get("avatar") or ""),
         "alias": [str(value) for value in alias if value],
-        "album_count": int(row.get("albumSize") or row.get("albumCount") or 0),
-        "track_count": int(row.get("musicSize") or row.get("trackCount") or 0),
+        "album_count": _catalog_artist_count(row.get("albumSize"), row.get("albumCount")),
+        "track_count": _catalog_artist_count(row.get("musicSize"), row.get("trackCount")),
     }
 
 
@@ -1090,11 +1099,14 @@ class LxServerClient:
     @serialize_source_operation
     @log_lxserver_transport_errors("upload", timeout_attr="management_timeout")
     async def upload_custom_source(self, filename: str, script_content: str,
-                                   *, allow_unsafe_vm: bool = False) -> dict:
+                                   *, allow_unsafe_vm: bool = False,
+                                   replace_existing: bool = False) -> dict:
         """上传自定义源脚本文本。lxserver 端点期望 JSON {filename, content}，成功返回 {success,id,metadata,...}。
 
         与 import 同契约：默认显式 allowUnsafeVM=false，只在调用方明确要求时
         才允许；需要不安全 VM 的脚本抛 ``UnsafeVmRequired``，不做自动重放。
+        ``replace_existing`` 仅为与 ManagedLxServerClient 的签名一致：lxserver
+        HTTP 上传没有“同名更新”能力，同 ID 仍报“已存在”，由上层回退复用已有源。
         """
         resp = await self._post_source_initialization(
             "/api/custom-source/upload",

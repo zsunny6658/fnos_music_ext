@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import glob
 import hashlib
 import math
@@ -18,7 +19,9 @@ import logging
 import os
 import re
 import shutil
+import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,7 +32,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager, closing
 from contextvars import ContextVar
 from copy import deepcopy
-from typing import Any, AsyncGenerator, Callable, Coroutine
+from typing import Any, AsyncGenerator, Callable, Coroutine, NamedTuple
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -58,11 +61,13 @@ try:
     from .scan_auth import ScanAdminSession, ScanAuthError, authx_header
     from . import localrecommend as localrec
     from . import localmatch
+    from . import artist_identity
     from . import music_compat
     from .organize import target_dir as layout_target_dir, safe_part as safe_layout_part
     from .userstorage import (
-        effective_user_root, merge_user_map, parse_user_map, user_ref_name,
-        user_storage_key, validate_effective_roots,
+        auto_user_root, effective_user_root, is_auto_user_dir_name, load_user_dir_names,
+        merge_user_map, migrate_user_dirs, parse_user_map, set_user_dir_names,
+        user_ref_name, validate_effective_roots,
     )
     from .organize import _ensure_target_dir as ensure_layout_dir
     from .media_url import hostname_for_log, validate_media_url
@@ -72,7 +77,10 @@ try:
     from . import transcode as tc
     from . import quality_policy as qp
     from .cache_gc import purge_rolling, sweep_orphan_lyrics
-    from .env_merge import parse_env_file, env_file_lock, render_env, write_env_atomic, resolve_musicdl_official_search
+    from .env_merge import (
+        NETEASE_PLAYLIST_RECIPIENTS_KEY, env_file_lock, parse_env_file, parse_netease_playlist_recipient_guids,
+        render_env, resolve_musicdl_official_search, write_env_atomic,
+    )
     from .fnlog import diag as fn_diag
     from .fnlog import env_snapshot_lines, purge_stale, redact, setup_logging, write_env_snapshot
     from .fscheck import probe_dir_writable as _probe_dir_writable
@@ -83,11 +91,13 @@ except ImportError:  # uvicorn --app-dir proxy
     from scan_auth import ScanAdminSession, ScanAuthError, authx_header  # type: ignore
     import localrecommend as localrec
     import localmatch  # type: ignore
+    import artist_identity  # type: ignore
     import music_compat  # type: ignore
     from organize import target_dir as layout_target_dir, safe_part as safe_layout_part
     from userstorage import (  # type: ignore
-        effective_user_root, merge_user_map, parse_user_map, user_ref_name,
-        user_storage_key, validate_effective_roots,
+        auto_user_root, effective_user_root, is_auto_user_dir_name, load_user_dir_names,
+        merge_user_map, migrate_user_dirs, parse_user_map, set_user_dir_names,
+        user_ref_name, validate_effective_roots,
     )
     from organize import _ensure_target_dir as ensure_layout_dir
     from media_url import hostname_for_log, validate_media_url  # type: ignore
@@ -97,7 +107,10 @@ except ImportError:  # uvicorn --app-dir proxy
     import transcode as tc  # type: ignore
     import quality_policy as qp  # type: ignore
     from cache_gc import purge_rolling, sweep_orphan_lyrics  # type: ignore
-    from env_merge import parse_env_file, env_file_lock, render_env, write_env_atomic, resolve_musicdl_official_search  # type: ignore
+    from env_merge import (  # type: ignore
+        NETEASE_PLAYLIST_RECIPIENTS_KEY, env_file_lock, parse_env_file, parse_netease_playlist_recipient_guids,
+        render_env, resolve_musicdl_official_search, write_env_atomic,
+    )
     from fnlog import diag as fn_diag  # type: ignore
     from fnlog import env_snapshot_lines, purge_stale, redact, setup_logging, write_env_snapshot  # type: ignore
     from fscheck import probe_dir_writable as _probe_dir_writable  # type: ignore
@@ -200,6 +213,15 @@ def _initial_musicdl_official_search() -> bool:
             env[key] = os.environ[key]
     return resolve_musicdl_official_search(
         env, env_file_exists=file_ok or "FNMUSIC_MUSICDL_ENABLED" in os.environ)
+
+
+def _netease_recipient_guids_from_config(raw: str | None) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    try:
+        return parse_netease_playlist_recipient_guids(raw)
+    except ValueError:
+        return ()
 
 
 CONF = {
@@ -347,6 +369,8 @@ CONF = {
     # 网易账号歌单注入（2.6.0）：默认关；需网易盒子启用并扫码登录，
     # 音乐页在热门推荐与官方歌单之间展示账号自建歌单（只读，不回写网易）
     "netease_my_playlists": os.environ.get("FNMUSIC_NETEASE_MY_PLAYLISTS", "false").lower() in ("true", "1", "yes"),
+    "netease_playlist_user_guids": _netease_recipient_guids_from_config(
+        os.environ.get(NETEASE_PLAYLIST_RECIPIENTS_KEY)),
     # 网易云歌单常驻（issue #38）：默认关；勾选后即使当前音源不是网易盒子，
     # 网易账号歌单仍注入且其曲目可播放（musicbox 进程由 webui 对账常驻保活）。
     # 只放宽歌单/播放链路；搜索仍仅在网易盒子为当前音源时使用网易结果
@@ -715,6 +739,7 @@ _ENV_WATCH_KEYS: dict[str, tuple[str, str]] = {
     "FNMUSIC_PUBLIC_PLAYLISTS_SELECTION": ("public_playlists_selection", "str"),
     "FNMUSIC_PUBLIC_PLAYLISTS_BY_USER": ("public_playlists_by_user", "str"),
     "FNMUSIC_NETEASE_MY_PLAYLISTS": ("netease_my_playlists", "bool"),
+    NETEASE_PLAYLIST_RECIPIENTS_KEY: ("netease_playlist_user_guids", "netease_playlist_guids"),
     "FNMUSIC_NETEASE_PLAYLIST_RESIDENT": ("netease_playlist_resident", "bool"),
     "FNMUSIC_COVER_DIR": ("cover_dir", "str"),
     "FNMUSIC_COVER_ENRICH": ("cover_enrich", "bool"),
@@ -760,6 +785,8 @@ def _env_watch_path() -> str:
 
 
 def _env_watch_parse(raw: str, kind: str):
+    if kind == "netease_playlist_guids":
+        return _netease_recipient_guids_from_config(raw)
     raw = str(raw or "").strip()
     if kind == "direct_bool":
         return raw.lower() in ("true", "1", "yes", "on")
@@ -1304,9 +1331,16 @@ def _refresh_recommend_config(changed: list[str] | set[str]) -> None:
 async def _env_watch_loop() -> None:
     last = _env_watch_stat()
     migration_retry_at = 0.0
+    netease_init_retry_at = 0.0
     while True:
         try:
             await asyncio.sleep(_ENV_WATCH_INTERVAL_S)
+            if CONF.get("netease_playlist_user_guids") is None and time.monotonic() >= netease_init_retry_at:
+                netease_init_retry_at = time.monotonic() + 30
+                try:
+                    await asyncio.to_thread(initialize_netease_playlist_users)
+                except (ValueError, OSError):
+                    logger.warning("网易账号歌单用户名单未初始化，将重试")
             if not CONF.get("public_playlists_by_user") and time.monotonic() >= migration_retry_at:
                 migration_retry_at = time.monotonic() + 30
                 try:
@@ -1337,7 +1371,7 @@ async def _env_watch_loop() -> None:
                 _refresh_recommend_config(changed)
                 logger.info(".env 热重载生效: %s", ",".join(sorted(changed)))
                 for key in sorted(changed):
-                    logger.info("[cfg] %s", redact(f"{key}={CONF.get(key)}"))
+                    logger.info("[cfg] %s", redact(f"{key}={_conf_log_value(key, CONF.get(key))}"))
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -2626,33 +2660,163 @@ def download_cover_bytes(url: str) -> "tuple[bytes, str] | None":
         return None
 
 
+# 取图诊断限频：同一个“桶”在间隔内只写一条 [diag] 日志，默认 10 分钟；取图失败按
+# 图片主机 60 秒一条。日志只记主机名、原因、耗时与状态码，不记完整封面地址
+# （封面地址常带签名参数）。
+_DIAG_RATE: dict[str, float] = {}
+_DIAG_RATE_S = 600.0
+_DIAG_RATE_MAX = 4096
+_COVER_FETCH_DIAG_INTERVAL_S = 60.0
+# 单张封面直出耗时达到这个毫秒数就记一条“取图慢”诊断。
+_COVER_FETCH_SLOW_MS = 1500
+
+
+def _diag_due(bucket: str, interval_s: float | None = None) -> bool:
+    """限频判断：同一桶距上次记录不足 interval_s 秒返回 False，否则记下时间并返回 True。"""
+    now = time.monotonic()
+    last = _DIAG_RATE.get(bucket)
+    if last is not None and now - last < (_DIAG_RATE_S if interval_s is None else interval_s):
+        return False
+    if len(_DIAG_RATE) >= _DIAG_RATE_MAX:
+        _DIAG_RATE.clear()
+    _DIAG_RATE[bucket] = now
+    return True
+
+
+def _cover_host(url: str) -> str:
+    """封面地址里的主机名（不含路径与查询串），供诊断日志使用。"""
+    try:
+        return (urlsplit(str(url or "")).hostname or "")[:80]
+    except ValueError:
+        return ""
+
+
+def _exc_chain(exc: BaseException) -> str:
+    """异常链上的类型名（外层>内层，最多 4 个），不输出异常文本。"""
+    names: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(names) < 4:
+        seen.add(id(current))
+        names.append(type(current).__name__)
+        current = current.__cause__ or current.__context__
+    return ">".join(names)
+
+
+class _CoverTrace:
+    """记录一次取图各阶段的耗时（httpx 官方 trace 扩展，不修改任何库代码）。
+
+    关注三个阶段的完整事件名：connection.connect_tcp.started 是建连，
+    connection.start_tls.started 是 TLS 握手，http11.receive_response_headers.started
+    是等待源站首字节。另外记下实际连到的地址族（ipv4/ipv6/代理），用来判断是否
+    走了 IPv6 或系统代理。"""
+
+    # 事件名 → 诊断里用的短名
+    STAGES = {
+        "connection.connect_tcp.started": "tcp",
+        "connection.start_tls.started": "tls",
+        "http11.receive_response_headers.started": "ttfb",
+    }
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.marks: list[tuple[str, float]] = []
+        self.addr = ""
+        self._pending_addr = ""
+
+    async def __call__(self, name: str, info: dict) -> None:
+        # 建连完成才认定地址族：没连上（DNS 失败、建连超时）时地址不可信。
+        if name == "connection.connect_tcp.complete":
+            self.addr = self._pending_addr
+            return
+        stage = self.STAGES.get(name)
+        if stage is None:
+            return
+        if stage == "tcp":
+            # 走系统代理时这里连的是代理地址（通常是本机回环地址），据此标记走了代理。
+            host = str((info or {}).get("host") or "")
+            port = (info or {}).get("port")
+            if host in ("127.0.0.1", "localhost", "::1") and port:
+                self._pending_addr = "proxy"
+            elif ":" in host:
+                self._pending_addr = "ipv6"
+            else:
+                self._pending_addr = "ipv4"
+        self.marks.append((stage, time.monotonic()))
+
+    def summary(self) -> str:
+        """各阶段耗时及地址族，例如 ipv4 tcp=1200 ttfb=2000。
+
+        地址族为空表示没有建立连接（DNS 失败或建连超时），记为 unreached。"""
+        spent: list[str] = []
+        last = self.started
+        for stage, at in self.marks:
+            spent.append(f"{stage}={round((at - last) * 1000)}")
+            last = at
+        return " ".join([self.addr or "unreached", *spent])
+
+
+def _diag_cover_fetch_failure(url: str, reason: str, ms: int, status: int = 0,
+                              exc: BaseException | None = None, trace: str = "") -> None:
+    """记录一次取图失败：主机、原因、耗时与状态码；同一图片主机 60 秒内只记一条。"""
+    host = _cover_host(url)
+    if not _diag_due(f"cover_fetch:{host}", _COVER_FETCH_DIAG_INTERVAL_S):
+        return
+    fields: dict = {"host": host or "-", "reason": reason, "ms": ms}
+    if status:
+        fields["status"] = status
+    if exc is not None:
+        fields["exc"] = _exc_chain(exc)
+    if trace:
+        fields["net"] = trace
+    fn_diag(logger, "cover_fetch_fail", **fields)
+
+
 _COVER_FETCH_ASYNC_TRANSPORT: "httpx.AsyncBaseTransport | None" = None
 
 
 async def _fetch_cover_bytes_async(url: str) -> "tuple[bytes, str] | None":
-    """异步下载封面图字节（代理直出用，issue #48）。失败/非图片一律 None。"""
+    """异步下载封面图字节（代理直出用，issue #48）。失败/非图片一律 None。
+
+    每个失败出口都写 cover_fetch_fail 诊断（主机名 + 原因 + 耗时 + 网络阶段），
+    用来区分 DNS 或建连失败、TLS 握手失败、等待源站首字节超时、源站拒绝
+    （403 等）、空响应与拿到非图片内容。"""
+    started = time.monotonic()
     url = str(url or "").strip()
     if not url.startswith(("http://", "https://")):
+        _diag_cover_fetch_failure(url, "non_http_url", 0)
         return None
     if _KW_TEXT_COVER_HOST in url:
         return None
+    trace = _CoverTrace()
     try:
         kwargs: dict = {"timeout": 8.0, "follow_redirects": True}
         if _COVER_FETCH_ASYNC_TRANSPORT is not None:
             kwargs["transport"] = _COVER_FETCH_ASYNC_TRANSPORT
         async with httpx.AsyncClient(**kwargs) as client:
-            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0"},
+                                 extensions={"trace": trace})
+        ms = int((time.monotonic() - started) * 1000)
         if r.status_code != 200:
+            _diag_cover_fetch_failure(url, "http_status", ms, status=r.status_code, trace=trace.summary())
             return None
         data = r.content or b""
-        if not data or len(data) > _COVER_FETCH_MAX_BYTES:
+        if not data:
+            _diag_cover_fetch_failure(url, "empty_body", ms, trace=trace.summary())
+            return None
+        if len(data) > _COVER_FETCH_MAX_BYTES:
+            _diag_cover_fetch_failure(url, "oversize", ms)
             return None
         mime = _sniff_image_mime(data)
         if not mime:
+            _diag_cover_fetch_failure(url, "non_image", ms, trace=trace.summary())
             return None
         return data, mime
     except Exception as e:
+        # 诊断：只记异常类型链（如 ReadTimeout>ReadError），不记可能带签名参数的地址。
         logger.debug("cover proxy fetch failed for %s: %s", url, type(e).__name__)
+        _diag_cover_fetch_failure(url, "exception", int((time.monotonic() - started) * 1000),
+                                  exc=e, trace=trace.summary())
         return None
 
 
@@ -3067,15 +3231,16 @@ def iter_cleanup_media_dirs() -> list[str]:
     except ValueError:
         pass
     users_dir = os.path.join(global_root, "users")
-    if os.path.isdir(users_dir):
+    if not os.path.islink(users_dir) and os.path.isdir(users_dir):
         try:
             names = os.listdir(users_dir)
         except OSError:
             names = []
         for name in names:
-            if len(name) == 64 and all(char in "0123456789abcdef" for char in name):
+            # 旧版的完整摘要目录与新版「用户名.归属码」目录都是可确认的用户根
+            if is_auto_user_dir_name(name):
                 path = os.path.join(users_dir, name)
-                if path not in dirs:
+                if not os.path.islink(path) and os.path.isdir(path) and path not in dirs:
                     dirs.append(path)
     return dirs
 
@@ -6013,6 +6178,8 @@ def build_metadata_payload(guid: str, data: dict | None) -> dict:
 
 
 def _conf_log_value(key: str, value: Any) -> Any:
+    if key == "netease_playlist_user_guids":
+        return "未初始化" if value is None else f"{len(value)} 位用户"
     lowered = key.lower()
     if any(part in lowered for part in _REDACT_KEY_PARTS):
         return "***" if value else ""
@@ -6091,6 +6258,25 @@ def list_music_users(db_path: str = "") -> list[dict]:
     return users
 
 
+def initialize_netease_playlist_users() -> None:
+    path = _env_watch_path()
+    if not os.path.isfile(path):
+        return
+    key = NETEASE_PLAYLIST_RECIPIENTS_KEY
+    if key in dict(parse_env_file(path, strict=True)[0]):
+        return
+    users = list_music_users()
+    guids = parse_netease_playlist_recipient_guids(json.dumps(
+        [user["guid"] for user in users if user["guid"] != "shared"], ensure_ascii=False))
+    with env_file_lock(path):
+        existing, comments = parse_env_file(path, strict=True)
+        # 用户查询在锁外执行；不能覆盖查询期间已保存的名单（包括空名单）。
+        if not os.path.isfile(path) or key in dict(existing):
+            return
+        raw = json.dumps(guids, ensure_ascii=False, separators=(",", ":"))
+        write_env_atomic(path, render_env([*existing, (key, raw)], trailing=comments))
+
+
 def migrate_public_playlist_users(users: list[dict] | None = None) -> None:
     path = _env_watch_path()
     if not os.path.isfile(path):
@@ -6113,6 +6299,232 @@ def migrate_public_playlist_users(users: list[dict] | None = None) -> None:
         write_env_atomic(path, render_env(updated, trailing=comments))
 
 
+# 最近一次启动时的用户目录改名结果，供管理页展示；每次启动覆盖。
+_USER_DIR_MIGRATION: dict = {}
+
+
+def _user_dir_migration_log_path() -> str:
+    """迁移记录文件：与歌单、收藏同在扩展主目录，不随缓存目录被清理。"""
+    return os.path.join(_HOME, "user_dir_migration.json")
+
+
+def _save_user_dir_migration(result: dict) -> None:
+    """把本次改名记录追加到主目录记录文件；本次没有冲突时清空冲突清单。
+
+    记录只用于事后核对哪些目录被改了名，读取或写入失败只记日志，不影响已完成的改名。
+    """
+    path = _user_dir_migration_log_path()
+    data: dict = {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            loaded = json.load(handle)
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, ValueError):
+        data = {}
+    records = [item for item in data.get("records") or [] if isinstance(item, dict)][-200:]
+    now = time.time()
+    records.extend(dict(item, at=now) for item in result.get("migrated") or [])
+    payload = {
+        "records": records,
+        "conflicts": [{"at": now, "path": item} for item in result.get("conflicts") or []],
+        "deferred": [{"at": now, "path": item} for item in result.get("deferred") or []],
+        "rewritten_refs": int(result.get("rewritten_refs") or 0),
+        "updated_at": now,
+    }
+    temporary = f"{path}.{uuid4().hex[:8]}.tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        os.replace(temporary, path)
+    except (OSError, ValueError) as exc:
+        _remove_quiet(temporary)
+        logger.warning("用户目录改名记录未能写入: %s", type(exc).__name__)
+
+
+def _official_music_reachable() -> bool:
+    """飞牛音乐服务此刻是否在监听。
+
+    扩展转发请求用的就是这个套接字，连得上说明服务在运行。目录改名后由飞牛音乐的
+    目录监听更新曲库登记；服务没运行时改名，登记会留在旧路径。
+    """
+    sock_path = str(CONF.get("upstream_sock") or "").strip()
+    if not sock_path:
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2.0)
+            sock.connect(sock_path)
+    except OSError:
+        return False
+    return True
+
+
+def _official_audio_bindings(old_name: str, new_name: str = "") -> tuple[
+        set[tuple[str, int, int | None]], set[tuple[str, int, int | None]]]:
+    """读取目录内的相对路径、文件编号和曲目编号；同一只读查询覆盖新旧位置。"""
+    path = str(CONF.get("music_db") or dailyrec.music_db_path())
+    if not path:
+        raise ValueError("飞牛音乐数据库不可用")
+    try:
+        from . import musicdb
+    except ImportError:
+        import musicdb
+    old_prefix = f"/users/{old_name}/"
+    new_prefix = f"/users/{new_name}/" if new_name else ""
+    with musicdb.privileged_read():
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)) as con:
+            rows = con.execute(
+                """SELECT af.path, af.id, track.id
+                     FROM audio_file af
+                     LEFT JOIN track ON track.audio_file_id = af.id AND track.is_audio_file_deleted = 0
+                    WHERE af.is_physical_file_deleted = 0
+                      AND (instr(af.path, ?) > 0 OR (? != '' AND instr(af.path, ?) > 0))""",
+                (old_prefix, new_prefix, new_prefix)).fetchall()
+    old, new = set(), set()
+    for audio_path, file_id, track_id in rows:
+        if old_prefix in audio_path:
+            old.add((audio_path.split(old_prefix, 1)[1], file_id, track_id))
+        if new_prefix and new_prefix in audio_path:
+            new.add((audio_path.split(new_prefix, 1)[1], file_id, track_id))
+    return old, new
+
+
+class _OfficialLibraryBindings:
+    """改名前后核对飞牛音乐官方曲库，保护收藏、歌单与曲目的关联。
+
+    旧目录的歌在官方曲库里有登记时：飞牛音乐没运行就不改名，等服务运行后下次启动
+    再做；改名后等官方库把登记换到新路径，超时仍留在旧路径就把目录改回原名，并且
+    本次启动不再尝试其它有登记的目录。官方库读不了或查询出错时一律按无法确认处理，
+    宁可不改名。
+    """
+
+    def __init__(self, *, wait_s: float = 20.0) -> None:
+        self._wait_s = max(float(wait_s), 0.0)
+        self._following = True  # 本次启动里官方库是否一直跟随改名
+        self._snapshot: tuple[str, set[tuple[str, int, int | None]]] | None = None
+
+    def can_rename(self, old_path: str) -> bool:
+        """官方曲库没有这个目录的登记时随时可改；有登记时要求飞牛音乐正在运行且仍在跟随。"""
+        self._snapshot = None
+        try:
+            old, _ = _official_audio_bindings(os.path.basename(old_path))
+        except Exception:
+            return False
+        if old and not (self._following and _official_music_reachable()):
+            return False
+        self._snapshot = (old_path, old)
+        return True
+
+    def followed(self, old_path: str, new_path: str) -> bool:
+        """等待官方库把登记从旧目录换到新目录，返回是否换完。"""
+        old_name = os.path.basename(old_path)
+        new_name = os.path.basename(new_path)
+        snapshot, self._snapshot = self._snapshot, None
+        if snapshot is None or snapshot[0] != old_path:
+            return False
+        before = snapshot[1]
+        if not before:
+            return True
+        deadline = time.monotonic() + self._wait_s
+        while True:
+            try:
+                remaining, moved = _official_audio_bindings(old_name, new_name)
+            except Exception:
+                self._following = False
+                return False
+            # 必须是同一批原登记；仅数量相同可能是扫描新建的曲目。
+            if not remaining and moved == before:
+                return True
+            if time.monotonic() >= deadline:
+                self._following = False
+                return False
+            time.sleep(0.5)
+
+
+def _run_user_dir_migration(users: list[dict]) -> dict:
+    """在线程里执行的改名主体：与热重载共用文件锁，避免同时改写引用文件。"""
+    with _LIBRARY_FILE_LOCK:
+        explicit = str(CONF.get("tee_save_dir") or "").strip()
+        global_root = explicit or detect_library_dir()
+        result = migrate_user_dirs(global_root, CONF["cache_dir"], users,
+                                   official=_OfficialLibraryBindings())
+    _save_user_dir_migration(result)
+    return result
+
+
+async def _migrate_user_dirs_on_startup(users: list[dict]) -> None:
+    """启动时把旧的自动用户目录改名为「用户名.归属码」，并同步歌曲引用。
+
+    只在启动阶段、服务开始处理请求之前执行一次，改名不会与下载写入并发。
+    官方库读不到（users 为空）时无事可做。旧目录的歌在飞牛音乐里有登记时，
+    由 _OfficialLibraryBindings 保证官方库跟着更新路径；没跟上的目录改回原名，
+    留到下次启动再试。
+    """
+    global _USER_DIR_MIGRATION
+    if not users:
+        return
+    try:
+        result = await asyncio.to_thread(_run_user_dir_migration, users)
+    except Exception as exc:  # 改名是启动的附属步骤，任何失败都不能挡住服务启动
+        logger.warning("用户目录改名未完成，保留原目录: %s", type(exc).__name__)
+        return
+    migrated = list(result.get("migrated") or [])
+    conflicts = list(result.get("conflicts") or [])
+    deferred = list(result.get("deferred") or [])
+    rewritten = int(result.get("rewritten_refs") or 0)
+    _USER_DIR_MIGRATION = {"at": time.time(), "migrated": migrated, "conflicts": conflicts,
+                           "deferred": deferred, "rewritten_refs": rewritten, "scan_requested": False}
+    if migrated:
+        logger.info("用户目录已改为「用户名.标识」命名: %d 个，更新歌曲引用 %d 条", len(migrated), rewritten)
+    if deferred:
+        logger.info("有 %d 个用户目录本次未改名（飞牛音乐未运行或曲库未能确认），下次启动再试", len(deferred))
+    if conflicts:
+        logger.warning("有 %d 个用户目录未能自动改名，文件原样保留，请在管理页查看", len(conflicts))
+    try:
+        _request_scan_for_migrated_users(migrated)
+    except Exception as exc:  # 扫描只是通知官方，失败不影响已完成的改名
+        logger.warning("用户目录已改名，但请求曲库扫描失败，请手动扫描: %s", type(exc).__name__)
+
+
+def _request_scan_for_migrated_users(migrated: list[dict]) -> None:
+    """为改名过的用户请求官方曲库重扫，并记录是否真的排入了扫描。
+
+    同一套扫描配置只请求一次：管理员扫描接口一次扫描整个曲库，与触发用户无关。
+    需要用户凭证的扫描路径在启动时发不出去，标记为未排入，管理页据此提示手动扫描。
+    """
+    requested_configs = set()
+    scan_requested = False
+    for item in migrated:
+        guid = str(item.get("guid") or "")
+        scan_path, scan_body = _scan_config(guid)
+        if not scan_path or (scan_path, scan_body) in requested_configs:
+            continue
+        requested_configs.add((scan_path, scan_body))
+        if not _scan_runs_without_credentials(scan_path):
+            continue
+        scan_requested = True
+        _schedule_library_scan(None, user_guid=guid)
+    _USER_DIR_MIGRATION["scan_requested"] = scan_requested
+
+
+async def _load_user_dir_names_on_startup() -> list[dict]:
+    """启动时读取官方库用户名并冻结自动用户目录名表，返回在用用户列表。
+
+    只在启动时读一次：读库会阻塞，所以放到线程里；运行期间用户改名不影响目录名，
+    下次启动再由迁移跟随改名。读取失败时返回空列表，目录名表也为空，自动目录回退
+    「user.归属码」并按归属码沿用已有目录，保存不中断。
+    """
+    try:
+        users = await asyncio.to_thread(list_music_users)
+    except Exception as exc:  # 官方库读不到只是少了用户名，不能挡住服务启动
+        logger.warning("读取飞牛音乐用户失败，自动用户目录暂用回退名: %s", type(exc).__name__)
+        return []
+    set_user_dir_names(load_user_dir_names(users, safe_layout_part))
+    return users
+
+
 async def _try_migrate_public_playlist_users() -> None:
     try:
         await asyncio.to_thread(migrate_public_playlist_users)
@@ -6130,12 +6542,12 @@ def _organize_target(user_guid: str = "") -> tuple[str, str]:
             raise ValueError("多用户模式必须选择要整理的用户")
         root = os.path.realpath(effective_user_root(CONF, user_guid, global_root))
         users_container = os.path.join(global_root, "users")
-        own_auto = os.path.join(global_root, "users", user_storage_key(user_guid))
+        # 与 effective_user_root 用同一规则取「自己的自动目录」，两者才始终一致
         inside_auto_container = (
             root == users_container or _path_is_within(root, users_container)
             or _path_is_within(users_container, root))
         if root == global_root or _path_is_within(global_root, root) or (
-                inside_auto_container and root != os.path.realpath(own_auto)):
+                inside_auto_container and root != os.path.realpath(auto_user_root(user_guid, global_root))):
             raise ValueError("不能从公共目录整理全部用户")
     else:
         if user_guid:
@@ -6239,6 +6651,8 @@ def _user_storage_status(users: list[dict]) -> dict:
         "admin_configured": bool(CONF.get("scan_admin_username") and CONF.get("scan_admin_password")),
         "users": entries,
         "stale_user_guids": sorted((set(directory_map) | set(scan_map)) - active),
+        # 最近一次启动的用户目录改名结果，供管理页提示重扫与人工处理冲突
+        "dir_migration": dict(_USER_DIR_MIGRATION),
     }
 
 
@@ -6454,6 +6868,11 @@ async def lifespan(fastapi_app: FastAPI):
     # songInfo 反查全冷，重建才能进持久层，不留"第二天才好"的空窗
     _sync_recommend_version_marker()
     if _background_jobs_enabled():
+        try:
+            await asyncio.to_thread(initialize_netease_playlist_users)
+            _refresh_recommend_config(apply_env_hot_reload())
+        except (ValueError, OSError):
+            logger.warning("网易账号歌单用户名单未初始化，将重试")
         await _try_migrate_public_playlist_users()
 
     sweeper_task = None
@@ -6528,6 +6947,10 @@ async def lifespan(fastapi_app: FastAPI):
 
     # 后台任务在降权之后创建，避免首个 await 期间以 root 写用户目录。
     if _background_jobs_enabled():
+        # 目录名表在降权后读取：读库会临时提权，写下载目录仍用运行身份；此时尚无请求
+        users = await _load_user_dir_names_on_startup()
+        # 旧目录改名同样放在服务开始处理请求之前，不会与下载写入并发
+        await _migrate_user_dirs_on_startup(users)
         sweeper_task = asyncio.create_task(_lyric_orphan_sweeper())
         log_task = asyncio.create_task(_log_retention_loop())
         if CONF.get("env_watch", True):
@@ -7573,12 +7996,12 @@ class _StagedSaveError(OSError):
     """上传失败；调用方仍拥有完整的原始下载，可保留缓存后重试。"""
 
 
-def _upload_staged_file(src_path: str, dest: str) -> bool:
+def _upload_staged_file(src_path: str, dest: str, *, create_mode: int | None = None) -> bool:
     """把本地已加工完的文件整体写入目标目录；网络挂载时即一次完整上传。
 
     网络文件系统没有「以终名原子写入」能力，写入中断可能在目标目录留下同名
     截断文件，因此写完必须核对大小，不符立即删残件。目标已存在且大小一致时
-    按既有语义复用，绝不覆盖用户文件。
+    按既有语义复用，绝不覆盖用户文件。直写回退传入 create_mode 时由调用方处理重名。
     """
     try:
         size = os.path.getsize(src_path)
@@ -7586,7 +8009,7 @@ def _upload_staged_file(src_path: str, dest: str) -> bool:
         logger.warning("staged: source missing %s: %s", src_path, e)
         return False
 
-    if os.path.exists(dest):
+    if create_mode is None and os.path.exists(dest):
         try:
             if os.path.getsize(dest) == size:
                 return True
@@ -7606,12 +8029,16 @@ def _upload_staged_file(src_path: str, dest: str) -> bool:
         with open(src_path, "rb") as source, open(dest, "xb") as target:
             created = True
             shutil.copyfileobj(source, target)
+            if create_mode is not None:
+                os.fchmod(target.fileno(), create_mode)
         if os.path.getsize(dest) != size:
             logger.warning("staged: size mismatch after upload: %s", dest)
             return False
         complete = True
         return True
     except OSError as e:
+        if create_mode is not None and isinstance(e, FileExistsError) and not created:
+            raise
         logger.warning("staged: upload failed for %s: %s", dest, e)
         return False
     finally:
@@ -7659,6 +8086,18 @@ def _staged_write_lyric(dest_audio: str, text: str) -> bool:
     return False
 
 
+def _prepare_library_audio(path: str, guid: str, title: str, artist: str, album: str, src: dict) -> None:
+    write_audio_tags(path, title, artist, album)
+    cover_url = _cover_url_of(src)
+    if cover_url and CONF.get("auto_cover", True):
+        try:
+            fetched = download_cover_bytes(cover_url)
+            if fetched and embed_audio_cover(path, fetched[0], fetched[1]):
+                logger.info("cover embedded for %s: %s", guid, path)
+        except Exception as exc:
+            logger.debug("cover embed step skipped for %s: %s", guid, type(exc).__name__)
+
+
 def _install_library_audio_staged(part: str, guid: str, ext: str, title: str,
                                   artist: str, album: str, src: dict, dest: str,
                                   *, user_guid: str = ""):
@@ -7674,15 +8113,7 @@ def _install_library_audio_staged(part: str, guid: str, ext: str, title: str,
     os.close(fd)
     try:
         shutil.copyfile(part, staged)
-        write_audio_tags(staged, title, artist, album)
-        cover_url = _cover_url_of(src)
-        if cover_url and CONF.get("auto_cover", True):
-            try:
-                fetched = download_cover_bytes(cover_url)
-                if fetched and embed_audio_cover(staged, fetched[0], fetched[1]):
-                    logger.info("cover embedded for %s: %s", guid, staged)
-            except Exception as e:
-                logger.debug("cover embed step skipped for %s: %s", guid, e)
+        _prepare_library_audio(staged, guid, title, artist, album, src)
         if not _upload_staged_file(staged, dest):
             raise _StagedSaveError(f"staged upload failed: {dest}")
     finally:
@@ -7698,13 +8129,43 @@ def _install_library_audio_staged(part: str, guid: str, ext: str, title: str,
     return dest, False
 
 
+def _publish_library_audio_direct(part: str, dest: str, guid: str, title: str, artist: str,
+                                  album: str, src: dict) -> bool:
+    parent = os.path.dirname(dest) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, work = tempfile.mkstemp(prefix=".fnmusic-audio-", suffix=".part", dir=parent)
+    try:
+        os.close(fd)
+        shutil.copyfile(part, work)
+        _prepare_library_audio(work, guid, title, artist, album, src)
+        mode = stat.S_IMODE(os.stat(part).st_mode)
+        os.chmod(work, mode)
+        try:
+            try:
+                # link 在目标同目录一次发布正式名，且不会覆盖竞争者刚创建的文件。
+                os.link(work, dest)
+            except OSError as exc:
+                if exc.errno not in (errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS):
+                    raise
+                if not _upload_staged_file(work, dest, create_mode=mode):
+                    raise OSError(f"library audio publication failed: {dest}") from exc
+        except FileExistsError:
+            existing = os.stat(dest, follow_symlinks=False)
+            if not stat.S_ISREG(existing.st_mode) or existing.st_size <= 0:
+                raise
+            return True
+        return False
+    finally:
+        _remove_quiet(work)
+
+
 def _install_library_audio(part: str, guid: str, ext: str, title: str, artist: str,
                            album: str, src: dict, *, user_guid: str = "") -> "tuple[str, bool]":
     """把已校验完整的音频转正进曲库：定名/落位/权限/标签/封面/影子歌词随迁。
 
     目标文件已存在（同 guid 重复落盘或同曲跨 guid，issue #52）一律复用已有文件：
     丢弃本次字节绝不覆盖（用户自有文件与已有标签都不动），只刷新 guid 引用让
-    后续播放命中本地。跨文件系统（缓存目录与曲库不同挂载点）退化为复制+删除。
+    后续播放命中本地。直写模式也先加工副本，再排他发布正式文件。
     staged/direct 按实际落点目录判定（use_staged_save 只看配置目录，旧引用把
     落点带离配置目录时会错配）。返回 (dest, reused)。
     """
@@ -7715,39 +8176,15 @@ def _install_library_audio(part: str, guid: str, ext: str, title: str, artist: s
         dest = library_media_path(guid, title, ext, artist=artist, album=album,
                                   directory=root, user_guid=user_guid)
         reused = os.path.exists(dest)
+        if not reused:
+            if user_guid or _staged_decision(os.path.dirname(dest) or "."):
+                return _install_library_audio_staged(
+                    part, guid, ext, title, artist, album, src, dest, user_guid=user_guid
+                )
+            reused = _publish_library_audio_direct(part, dest, guid, title, artist, album, src)
+        _remove_quiet(part)
         if reused:
-            # 复用判定先行（双模式共用）：不做标签改写、不下载封面——
-            # 用户自有文件的字节绝不动（issue #52）。
-            _remove_quiet(part)
             logger.info("library file already exists for %s, reuse %s", guid, dest)
-            remember_media_path(guid, dest, user_guid=user_guid)
-            # 自动下载歌词开启时，无音频时代落在 cache 的影子歌词跟随音频进曲库，词曲贴身
-            if CONF.get("lyric_auto_dl"):
-                promote_shadow_lyric(guid, dest)
-            return dest, reused
-        if user_guid or _staged_decision(os.path.dirname(dest) or "."):
-            return _install_library_audio_staged(
-                part, guid, ext, title, artist, album, src, dest, user_guid=user_guid
-            )
-        os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-        try:
-            os.replace(part, dest)
-        except OSError:
-            tmp = f"{dest}.{uuid4().hex[:8]}.part"
-            shutil.copyfile(part, tmp)
-            os.replace(tmp, dest)
-            _remove_quiet(part)
-        write_audio_tags(dest, title, artist, album)
-        # 自动下载封面：音乐文件已完整落库才走到这里（下载失败根本进不了
-        # finalize），封面字节直接内嵌进音频——不产生独立封面文件，无孤儿
-        cover_url = _cover_url_of(src)
-        if cover_url and CONF.get("auto_cover", True):
-            try:
-                fetched = download_cover_bytes(cover_url)
-                if fetched and embed_audio_cover(dest, fetched[0], fetched[1]):
-                    logger.info("cover embedded for %s: %s", guid, dest)
-            except Exception as e:
-                logger.debug("cover embed step skipped for %s: %s", guid, e)
         remember_media_path(guid, dest, user_guid=user_guid)
         # 自动下载歌词开启时，无音频时代落在 cache 的影子歌词跟随音频进曲库，词曲贴身
         if CONF.get("lyric_auto_dl"):
@@ -7915,6 +8352,8 @@ async def _promote_deferred_cache(headers: dict, guid: str, cached: str,
     # 完成（fd 打开后 os.replace 不影响已打开句柄），再动文件；否则极端调度顺序
     # 下 replace 先于 open，当次响应体拿不到文件（重试可自愈，但没必要让它发生）。
     await asyncio.sleep(0.5)
+    if not CONF.get("tee_save_enabled"):
+        return
     try:
         src = dict(retained or {})
         title, artist, album = _tag_fields(src)
@@ -7925,7 +8364,7 @@ async def _promote_deferred_cache(headers: dict, guid: str, cached: str,
         ext = os.path.splitext(cached)[1].lstrip(".").lower() or "mp3"
         if CONF.get("tee_save_by_user"):
             user_guid = await _resolve_storage_user(headers)
-            if not user_guid:
+            if not user_guid or not CONF.get("tee_save_enabled") or not CONF.get("tee_save_by_user"):
                 return
             await _copy_saved_audio_for_user(
                 guid, user_guid, cached, headers,
@@ -8119,6 +8558,16 @@ def _scan_config(user_guid: str = "") -> "tuple[str, str]":
     return _parse_scan_raw(str(CONF.get("library_scan_path") or ""))
 
 
+def _scan_runs_without_credentials(scan_path: str) -> bool:
+    """该扫描路径不需要用户凭证就能触发：仅管理员扫描路径，且已配置管理员账号。
+
+    管理员扫描由扩展自己登录管理员会话，触发者是谁无关紧要；其它扫描路径要把
+    触发请求的用户凭证透传给官方接口，启动时没有这样的凭证。
+    """
+    return scan_path == _ADMIN_SCAN_PATH and bool(
+        CONF.get("scan_admin_username") and CONF.get("scan_admin_password"))
+
+
 def _clean_scan_headers(headers: dict | None) -> dict:
     """提取扫描请求所需的会话凭据，过滤跨路径无效或危险的头部。
 
@@ -8295,11 +8744,13 @@ def _schedule_library_scan(headers: dict | None, user_guid: str = "") -> None:
     冷却期内若有新文件落盘，记录待扫任务，冷却结束后自动补扫，防止漏扫。
     """
     scan_path, _scan_body = _scan_config(user_guid)
-    if not scan_path or not headers:
+    # 管理员扫描路径不需要用户凭证：启动时的目录改名没有用户请求，也能触发扫描。
+    admin_only = _scan_runs_without_credentials(scan_path)
+    if not scan_path or (not headers and not admin_only):
         return
 
     safe_headers = _clean_scan_headers(headers)
-    if not safe_headers:
+    if not safe_headers and not admin_only:
         return
 
     cooldown_cfg = CONF.get("scan_cooldown_s")
@@ -8376,8 +8827,29 @@ def stream_tee_response(
         headers["content-type"] = media_type_for_ext(resolved_ext)
     full_resource, expected = _stream_cache_eligibility(resp)
     ext = resolved_ext or ext_from_content_type(resp.headers.get("content-type", ""))
+    pending_save: Callable[[], Coroutine[Any, Any, None]] | None = None
+    upstream_closed = False
+
+    async def close_upstream() -> None:
+        nonlocal upstream_closed
+        if upstream_closed:
+            return
+        upstream_closed = True
+        try:
+            await resp.aclose()
+        finally:
+            if client_to_close:
+                await client_to_close.aclose()
+
+    async def cancel_tee_tasks(*tasks: asyncio.Task | None) -> None:
+        pending = [task for task in tasks if task is not None and not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def body() -> AsyncGenerator[bytes, None]:
+        nonlocal pending_save
         started = time.monotonic()
         first_ms = None
         delivery_outcome = "complete"
@@ -8392,8 +8864,71 @@ def stream_tee_response(
         tee_active_token = False
         trigger_headers = scan_headers_factory() if scan_headers_factory is not None else {}
         save_scope = _storage_scope(trigger_headers) if CONF.get("tee_save_by_user") else ""
-        retry_corrupt_tee = False
         upstream_aborted = False
+
+        async def finish_save(path: str) -> None:
+            retry_corrupt = False
+            try:
+                info = pre_info
+                save_user = ""
+                if user_task is not None:
+                    try:
+                        save_user = await asyncio.wait_for(user_task, timeout=4.0) or ""
+                    except Exception:
+                        save_user = ""
+                if info is None and info_task is not None:
+                    try:
+                        info = await asyncio.wait_for(info_task, timeout=8.0)
+                    except Exception:
+                        info = None
+                retained = None
+                if retained_factory and (info is None or not _tag_fields(info)[0]):
+                    try:
+                        retained = retained_factory()
+                    except Exception:
+                        pass
+                tee_effective = tee_enabled
+                if not tee_effective and CONF.get("fav_auto_bind"):
+                    per_user = bool(CONF.get("tee_save_by_user"))
+                    if per_user and any(intent.get("fav") for intent in _bind_pending.get(guid, {}).values()):
+                        try:
+                            save_user = await _resolve_storage_user(trigger_headers) or ""
+                        except Exception:
+                            save_user = ""
+                    if CONF.get("fav_auto_bind") and per_user == bool(CONF.get("tee_save_by_user")):
+                        tee_effective = any(
+                            intent.get("fav")
+                            and (not per_user or user_guid == save_user)
+                            and _fav_bind_pending(guid, user_guid)
+                            for user_guid, intent in _bind_pending.get(guid, {}).items()
+                        )
+                if CONF.get("tee_save_by_user"):
+                    meta = await asyncio.to_thread(
+                        _tee_finalize, path, guid, ext, info, tee_effective, retained,
+                        task_scope=save_scope, user_guid=save_user)
+                else:
+                    meta = await asyncio.to_thread(
+                        _tee_finalize, path, guid, ext, info, tee_effective, retained)
+                if not meta:
+                    retry_corrupt = tee_effective and _lossless_is_blacklisted(guid)
+                elif tee_effective and not meta.get("deferred"):
+                    if post_finalize is not None:
+                        await post_finalize(meta)
+                    if trigger_headers:
+                        _schedule_library_scan(trigger_headers, user_guid=str(meta.get("user_guid") or ""))
+                    _dispatch_official_binding(guid, (trigger_headers or None) if tee_enabled else None, meta)
+            except Exception as exc:
+                logger.warning("tee finalize execution failed for %s: %s", guid, type(exc).__name__)
+                _remove_quiet(path)
+            finally:
+                if tee_active_token:
+                    _tee_active_release(guid, save_scope)
+                await cancel_tee_tasks(info_task, user_task)
+            if retry_corrupt:
+                if CONF.get("tee_save_by_user"):
+                    _ensure_user_saved(guid, trigger_headers, gate_key="tee_save_enabled")
+                else:
+                    _register_background_fetch(_synth_request(trigger_headers), guid, "tee_save_enabled")
 
         def _close_tee_file() -> None:
             nonlocal fp, part
@@ -8485,68 +9020,11 @@ def stream_tee_response(
                 raise
             eof = True
             _close_tee_file()
-            if part and eof and written >= 1024 and (expected is None or written == expected):
-                # 无论客户端连接此时是否已关闭（curl 接收完直接 EOF 退出，Starlette 会 aclose 生成器），
-                # 完整的音频已全部接收完毕，落盘与标签写入必须受 shield 保护完整执行完毕，
-                # 且立即解绑 part，绝不能被 GeneratorExit / CancelledError 提前打断导致 part 在 finally 中被误删。
+            if part and written >= 1024 and (expected is None or written == expected):
+                # 响应体只交接完整下载；发送结束消息后才等待元数据和入库。
                 to_finalize = part
+                pending_save = lambda: finish_save(to_finalize)
                 part = None
-                with anyio.CancelScope(shield=True):
-                    info = pre_info
-                    save_user = ""
-                    if user_task is not None:
-                        try:
-                            save_user = await asyncio.wait_for(user_task, timeout=4.0) or ""
-                        except Exception:
-                            save_user = ""
-                        user_task = None
-                    if info is None and info_task:
-                        try:
-                            info = await asyncio.wait_for(info_task, timeout=8.0)
-                        except Exception:
-                            info = None
-                    if info is None or not _tag_fields(info)[0]:
-                        # issue #52：源站 info 缺失/残缺时，内存搜索会话是零 IO 兜底
-                        # （播放时会话必在），作为元数据回查链最前面的一环传入
-                        try:
-                            retained = retained_factory() if retained_factory else None
-                        except Exception:
-                            retained = None
-                    else:
-                        retained = None
-                    try:
-                        # 播放期间已收藏/加歌单的 guid 按入库语义 finalize（issue #82）：
-                        # 边听边存关闭时也直接进曲库，否则收藏意图无人调度只能空等超时
-                        tee_effective = tee_enabled or bool(_bind_pending.get(guid))
-                        if CONF.get("tee_save_by_user"):
-                            meta = await asyncio.to_thread(
-                                _tee_finalize, to_finalize, guid, ext, info, tee_effective, retained,
-                                task_scope=save_scope, user_guid=save_user)
-                        else:
-                            meta = await asyncio.to_thread(
-                                _tee_finalize, to_finalize, guid, ext, info, tee_effective, retained)
-                        if not meta:
-                            retry_corrupt_tee = tee_effective and _lossless_is_blacklisted(guid)
-                        else:
-                            # 自动下载歌词：补拉必须在通知官方扫描之前完成（入库即带歌词）
-                            if post_finalize is not None:
-                                await post_finalize(meta)
-                            scan_headers = scan_headers_factory() if scan_headers_factory is not None else None
-                            if scan_headers and not meta.get("deferred"):
-                                # 元数据缺失暂存 cache 的曲目不触发曲库扫描/官方绑定，
-                                # 待转正后由 _promote_deferred_cache 统一调度
-                                _schedule_library_scan(
-                                    scan_headers, user_guid=str(meta.get("user_guid") or ""))
-                            if tee_effective and not meta.get("deferred"):
-                                # 官方绑定意图（收藏/歌单）统一在下载落库完成后调度
-                                _dispatch_official_binding(guid, scan_headers, meta)
-                    except Exception as exc:
-                        logger.warning("tee finalize execution failed for %s: %s", guid, type(exc).__name__)
-                        if os.path.exists(to_finalize):
-                            try:
-                                os.remove(to_finalize)
-                            except OSError:
-                                pass
         finally:
             _close_tee_file()
             resume_part = None
@@ -8565,17 +9043,11 @@ def stream_tee_response(
                         pass
                     part = None
             with anyio.CancelScope(shield=True):
-                if tee_active_token:
-                    _tee_active_release(guid, save_scope)
-                if info_task and not info_task.done():
-                    info_task.cancel()
-                    await asyncio.gather(info_task, return_exceptions=True)
-                if user_task is not None and not user_task.done():
-                    user_task.cancel()
-                    await asyncio.gather(user_task, return_exceptions=True)
-                await resp.aclose()
-                if client_to_close:
-                    await client_to_close.aclose()
+                if pending_save is None:
+                    if tee_active_token:
+                        _tee_active_release(guid, save_scope)
+                    await cancel_tee_tasks(info_task, user_task)
+                await close_upstream()
                 if resume_part:
                     if CONF.get("tee_save_by_user"):
                         _register_tee_handoff(guid, resume_part, written, expected, ext,
@@ -8583,13 +9055,6 @@ def stream_tee_response(
                     else:
                         _register_tee_handoff(
                             guid, resume_part, written, expected, ext, scan_headers_factory)
-                if retry_corrupt_tee:
-                    if CONF.get("tee_save_by_user"):
-                        _ensure_user_saved(guid, trigger_headers, gate_key="tee_save_enabled")
-                    else:
-                        _register_background_fetch(
-                            _synth_request(scan_headers_factory() if scan_headers_factory else {}),
-                            guid, "tee_save_enabled")
             if not eof and delivery_outcome == "complete":
                 delivery_outcome = "client_closed"
             _log_stream_delivery(
@@ -8597,7 +9062,24 @@ def stream_tee_response(
                 first_ms, int((time.monotonic() - started) * 1000),
             )
 
-    return StreamingResponse(body(), status_code=resp.status_code, headers=headers)
+    body_iterator = body()
+
+    class TeeResponse(StreamingResponse):
+        async def __call__(self, scope, receive, send):
+            nonlocal pending_save
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await body_iterator.aclose()
+                        await close_upstream()
+                    finally:
+                        save, pending_save = pending_save, None
+                        if save is not None:
+                            await save()
+
+    return TeeResponse(body_iterator, status_code=resp.status_code, headers=headers)
 
 
 def _credential_scope(request: Request) -> str:
@@ -9662,7 +10144,7 @@ async def _direct_redirect_response(request: Request, guid: str) -> Response | N
     if time.monotonic() >= binding.expires_at:
         return _direct_error(409, "target_expired")
     background_save = False
-    if request.method == "GET":
+    if request.method == "GET" and CONF.get("tee_save_enabled"):
         if CONF.get("tee_save_by_user"):
             _ensure_user_saved(guid, copy_incoming_headers(request),
                                gate_key="tee_save_enabled", direct_target=binding.target)
@@ -10006,8 +10488,10 @@ async def _copy_saved_audio_for_user(guid: str, user_guid: str, source: str,
 async def _ensure_user_saved_task(guid: str, headers: dict, gate_key: str,
                                   direct_target: DirectMediaTarget | None = None) -> None:
     try:
+        if not CONF.get(gate_key) or not CONF.get("tee_save_by_user"):
+            return
         user_guid = await _resolve_storage_user(headers)
-        if not user_guid:
+        if not user_guid or not CONF.get(gate_key) or not CONF.get("tee_save_by_user"):
             return
         if find_saved_user_file(guid, user_guid):
             saved = find_saved_user_file(guid, user_guid)
@@ -10036,7 +10520,7 @@ async def _ensure_user_saved_task(guid: str, headers: dict, gate_key: str,
 
 def _ensure_user_saved(guid: str, headers: dict, *, gate_key: str = "tee_save_enabled",
                        direct_target: DirectMediaTarget | None = None) -> None:
-    if not CONF.get("tee_save_by_user") or not headers:
+    if not CONF.get(gate_key) or not CONF.get("tee_save_by_user") or not headers:
         return
     key = _save_task_key(guid, _storage_scope(headers))
     existing = _ensure_user_save_tasks.get(key)
@@ -10967,7 +11451,87 @@ async def _maybe_retry_official_binds(request: Request, user_guid: str,
             _dispatch_official_binding(guid, headers, None)
 
 
-async def _stream_head_response(request: Request, guid: str, cached: str | None, range_header: str | None) -> Response:
+class _OnlinePlayback(NamedTuple):
+    total: int | None
+    etag: str | None
+
+
+_ONLINE_PLAYBACK_TTL_S = 300.0
+_ONLINE_PLAYBACK_MAX = 512
+_ONLINE_PLAYBACK: OrderedDict[str, tuple[float, _OnlinePlayback]] = OrderedDict()
+
+
+def _online_playback_key(request: Request, guid: str) -> str:
+    return _representation_key(
+        _credential_scope(request), request.client.host if request.client else "",
+        request.headers.get("user-agent", ""), guid, request.query_params.get("_ext_hls_stub") == "1",
+    )
+
+
+def _active_online_playback(key: str) -> _OnlinePlayback | None:
+    entry = _ONLINE_PLAYBACK.pop(key, None)
+    now = time.monotonic()
+    if entry is None or entry[0] <= now:
+        return None
+    _ONLINE_PLAYBACK[key] = (now + _ONLINE_PLAYBACK_TTL_S, entry[1])
+    return entry[1]
+
+
+def _online_content_range(response: httpx.Response) -> tuple[int, int, int | None] | None:
+    match = re.fullmatch(r"bytes\s+([0-9]{1,19})-([0-9]{1,19})/([0-9]{1,19}|\*)",
+                         response.headers.get("content-range", "").strip(), re.I)
+    if response.status_code != 206 or match is None:
+        return None
+    start, end = int(match[1]), int(match[2])
+    total = int(match[3]) if match[3] != "*" else None
+    if start > end or (total is not None and end >= total):
+        return None
+    length = response.headers.get("content-length")
+    if length is not None and length != str(end - start + 1):
+        return None
+    return start, end, total
+
+
+def _online_playback_identity(response: httpx.Response) -> _OnlinePlayback:
+    length = response.headers.get("content-length", "")
+    content_range = _online_content_range(response)
+    total = content_range[2] if content_range else None
+    if response.status_code == 200 and re.fullmatch(r"[0-9]{1,19}", length):
+        total = int(length)
+    etag = response.headers.get("etag", "").strip()
+    return _OnlinePlayback(total, _representation_key(etag) if re.fullmatch(r'"[^"]*"', etag) else None)
+
+
+def _remember_online_playback(key: str, response: httpx.Response) -> None:
+    _ONLINE_PLAYBACK.pop(key, None)
+    _ONLINE_PLAYBACK[key] = (time.monotonic() + _ONLINE_PLAYBACK_TTL_S, _online_playback_identity(response))
+    while len(_ONLINE_PLAYBACK) > _ONLINE_PLAYBACK_MAX:
+        _ONLINE_PLAYBACK.popitem(last=False)
+
+
+def _matches_online_playback(response: httpx.Response, range_header: str | None,
+                             playback: _OnlinePlayback) -> bool:
+    current = _online_playback_identity(response)
+    if playback.total is not None and playback.total != current.total:
+        return False
+    if playback.etag is not None and playback.etag != current.etag:
+        return False
+    if range_header is None:
+        return _stream_cache_eligibility(response)[0]
+    requested = re.fullmatch(r"bytes\s*=\s*([0-9]{0,19})-([0-9]{0,19})", range_header.strip(), re.I)
+    delivered = _online_content_range(response)
+    if requested is None or delivered is None:
+        return False
+    start, end, total = delivered
+    if total is not None:
+        return (start, end) == parse_http_range(f"bytes={requested[1]}-{requested[2]}", total)
+    # 没有总长时不能证明较短的响应已到文件末尾；有明确终点就要求完全匹配。
+    return bool(requested[1] and start == int(requested[1])
+                and (not requested[2] or end == int(requested[2])))
+
+
+async def _stream_head_response(request: Request, guid: str, cached: str | None, range_header: str | None,
+                                online_playback: _OnlinePlayback | None = None) -> Response:
     """HEAD 探测（部分手机播放器先 HEAD 后 GET）：缓存命中回真实大小头；在线源轻量试开一次即关。"""
     if cached:
         ext = os.path.splitext(cached)[1].lstrip(".") or "mp3"
@@ -10988,9 +11552,13 @@ async def _stream_head_response(request: Request, guid: str, cached: str | None,
         if val:
             headers[key] = val
     with anyio.CancelScope(shield=True):
-        await resp.aclose()
-        if owned:
-            await owned.aclose()
+        try:
+            await resp.aclose()
+        finally:
+            if owned:
+                await owned.aclose()
+    if online_playback is not None and not _matches_online_playback(resp, range_header, online_playback):
+        return _direct_error(409, "range_identity_unavailable")
     if ext:
         headers["content-type"] = media_type_for_ext(ext)
     length = headers.get("content-length", "")
@@ -11220,16 +11788,22 @@ async def stream_track(request: Request, subpath: str = ""):
     if not is_online_guid(guid):
         return await forward_to_upstream(request, get_upstream_client(request.app))
     range_header = request.headers.get("range")
-    if (_nonzero_range(range_header) and request.query_params.get("_ext_hls_stub") != "1"
+    playback_key = _online_playback_key(request, guid)
+    online_playback = (
+        _active_online_playback(playback_key) if range_header is not None or request.method == "HEAD" else None
+    )
+    if (online_playback is None and _nonzero_range(range_header) and request.query_params.get("_ext_hls_stub") != "1"
             and _DIRECT_TARGET_BINDINGS.known(_direct_scope(request), guid)):
         return await _direct_redirect_response(request, guid)
     source = source_from_online_guid(guid)
     provider = source if source in ("netease", "lx") else "musicdl"
-    if (_nonzero_range(range_header) and request.query_params.get("_ext_hls_stub") != "1"
+    if (online_playback is None and _nonzero_range(range_header) and request.query_params.get("_ext_hls_stub") != "1"
             and CONF.get(_DIRECT_PLAY_CONF_KEYS[provider])
             and not _DIRECT_FILE_BINDINGS.matches(_direct_scope(request), guid)):
         return _direct_error(409, "range_identity_unavailable")
     if request.method == "HEAD":
+        if online_playback is not None:
+            return await _stream_head_response(request, guid, None, range_header, online_playback)
         local_head = await resolve_local_play(request, guid)
         if local_head is not None:
             guarded = _direct_file_response_guard(request, guid, local_head["path"])
@@ -11252,18 +11826,22 @@ async def stream_track(request: Request, subpath: str = ""):
             return direct
         return await _stream_head_response(request, guid, cached, range_header)
     # 本地曲库命中优先于普通试听缓存（规格）：命中且可播则完全不触在线链路
-    local = await resolve_local_play(request, guid)
+    # Active online requests must keep their byte layout after a library file appears.
+    local = await resolve_local_play(request, guid) if online_playback is None else None
     if local is not None:
         guarded = _direct_file_response_guard(request, guid, local["path"])
         if guarded is not None:
             return guarded
         local_resp = await _serve_local_stream(guid, local, range_header)
         if local_resp is not None:
+            _ONLINE_PLAYBACK.pop(playback_key, None)
             fn_diag(logger, "direct_bypassed", guid=guid, reason="local_hit")
             return local_resp
     # 本地起播失败或因故障跳过：客户端续拉偏移可能指向本地布局，不能套到在线文件上
-    range_header = _sanitize_stale_local_range(guid, range_header)
-    cached = find_cache_file(guid, playback=True)
+    cached = None
+    if online_playback is None:
+        range_header = _sanitize_stale_local_range(guid, range_header)
+        cached = find_cache_file(guid, playback=True)
     log_stream_probe(request.method, guid, range_header, bool(cached))
     if cached:
         guarded = _direct_file_response_guard(request, guid, cached)
@@ -11272,7 +11850,7 @@ async def stream_track(request: Request, subpath: str = ""):
         fn_diag(logger, "direct_bypassed", guid=guid, reason="cache_hit")
         if CONF.get("tee_save_by_user"):
             _ensure_user_saved(guid, copy_incoming_headers(request), gate_key="tee_save_enabled")
-        if request.method != "HEAD" and _is_deferred_cache_file(guid, cached):
+        if CONF.get("tee_save_enabled") and _is_deferred_cache_file(guid, cached):
             # 元数据缺失暂存 cache 的曲目（issue #52）：重播时补齐元数据转正进曲库。
             # retained/headers 在请求上下文内先取好，重活放后台任务不阻塞出流。
             promote_headers = copy_incoming_headers(request)
@@ -11280,8 +11858,15 @@ async def stream_track(request: Request, subpath: str = ""):
             asyncio.create_task(_promote_deferred_cache(promote_headers, guid, cached, promote_retained))
         ext = os.path.splitext(cached)[1].lstrip(".") or "mp3"
         localmatch.clear_served(guid)
+        _ONLINE_PLAYBACK.pop(playback_key, None)
         return serve_file_with_range(cached, range_header, media_type_for_ext(ext),
                                      delivery_kind="cached", delivery_guid=guid)
+    if online_playback is None:
+        direct = await _direct_redirect_response(request, guid)
+        if direct is not None:
+            if direct.status_code == 302:
+                _ONLINE_PLAYBACK.pop(playback_key, None)
+            return direct
     item, entry = _retained_track(request, guid)
     candidates = [guid]
     # 网易曲目（含网易账号歌单/推荐里的网易曲目）→ 优先 dl/lx 正版（非翻唱）
@@ -11296,7 +11881,8 @@ async def stream_track(request: Request, subpath: str = ""):
     if direct is not None and source_from_online_guid(guid) != "netease":
         return direct
     # Byte offsets are encoding-specific: do not cross sources on seek/probe.
-    if should_cache(range_header) and item and request.query_params.get("_ext_rendition") != "1":
+    if (online_playback is None and should_cache(range_header) and item
+            and request.query_params.get("_ext_rendition") != "1"):
         candidates += [online_guid_from_item(x) for x in ordered_stream_alternatives(item)]
     deadline = asyncio.get_running_loop().time() + (
         _lx_stream_startup_timeout_s() if source_from_online_guid(guid) == "lx" else _STREAM_STARTUP_S)
@@ -11367,6 +11953,17 @@ async def stream_track(request: Request, subpath: str = ""):
                     target = request.url.include_query_params(guid=candidate, _ext_rendition="1")
                     location = target.path + (f"?{target.query}" if target.query else "")
                     return RedirectResponse(location, status_code=307, headers={"Cache-Control": "no-store"})
+                if online_playback is not None:
+                    if not _matches_online_playback(resp, range_header, online_playback):
+                        with anyio.CancelScope(shield=True):
+                            try:
+                                await resp.aclose()
+                            finally:
+                                if owned:
+                                    await owned.aclose()
+                        return _direct_error(409, "range_identity_unavailable")
+                elif not re.fullmatch(r"bytes\s*=\s*0-[01]", (range_header or "").strip(), re.I):
+                    _remember_online_playback(playback_key, resp)
                 # Cache the selected source's bytes under its own GUID, never
                 # splice a failed stream or alias different encodings for seeks.
                 if not should_cache(range_header) and not _stream_cache_eligibility(resp)[0]:
@@ -12738,9 +13335,16 @@ async def _online_cover_delivery(cover: str, guid: str = "") -> Response | None:
         if guid:
             _cover_guid_url_remember(guid, cover)
         return RedirectResponse(cover, status_code=302)
+    started = time.monotonic()
     resp = await _proxied_cover_response(cover)
     if resp is not None and guid:
         await asyncio.to_thread(_cover_guid_url_persist, guid, cover)
+        # 诊断：单张封面直出耗时达到 1.5 秒记一条（同一图片主机 10 分钟一条），
+        # 用来区分“取图慢”和“取不到”。
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        host = _cover_host(cover)
+        if elapsed_ms >= _COVER_FETCH_SLOW_MS and _diag_due(f"cover_slow:{host}"):
+            fn_diag(logger, "cover_fetch_slow", host=host or "-", ms=elapsed_ms)
     return resp
 
 
@@ -12852,8 +13456,110 @@ async def _official_album_cover_ref(request: Request, album_guid: str) -> str:
         return ""
 
 
+async def _public_playlist_cover_url(request: Request, guid: str, entry: "dict | None") -> str:
+    """公共歌单的封面直链：摘要自带的优先；洛雪榜单摘要不带封面，现场解析。"""
+    own = pubpl.cover_url_for(guid)
+    if own:
+        return own
+    if not pubpl.is_lx_chart(entry):
+        return ""
+    resolved = await pubpl.resolve_chart_cover(request.app.state, guid, entry)
+    if not resolved and _diag_due(f"chart_cover_unresolved:{guid}"):
+        fn_diag(logger, "chart_cover_unresolved", guid=guid,
+                tracks=len(pubpl.cached_tracks(guid) or []))
+    return resolved
+
+
+# 歌单封面候选取图的总预算与错峰间隔：首个候选立即开始；它迟迟不出结果时每隔
+# 1.5 秒再启动下一个候选（最多 3 个），谁先取到图谁胜出，其余任务立即取消。
+_PLAYLIST_COVER_DEADLINE_S = 5.0
+_PLAYLIST_COVER_HEDGE_S = 1.5
+
+
+async def _playlist_cover_candidate(request: Request, kind: str, value: str) -> "tuple[Response | None, str]":
+    """尝试一个歌单封面候选，返回 (响应, 胜出的封面直链)；失败返回 (None, "")。
+
+    kind="url"：代理下载封面图。kind="local"：官方本地封面文件；找不到时先归位到
+    专辑封面资源，仍找不到再透传官方封面接口。
+    """
+    try:
+        if kind == "url":
+            response = await _proxied_cover_response(value)
+            return response, (value if response is not None else "")
+        size = request.query_params.get("size")
+        response = _official_cover_file_response(value, size)
+        if response is None:
+            # 裸曲目 guid（无内嵌图回落形态）：归位到专辑封面资源再试。
+            # 归位成功后续透传官方也用带前缀引用（官方按前缀定位资源）。
+            healed = await _album_cover_heal_ref(request, value)
+            if healed:
+                value = healed
+                response = _official_cover_file_response(value, size)
+        if response is None:
+            params = {"coverId": value}
+            if size:
+                params["size"] = size
+            fetched = await get_upstream_client(request.app).get(
+                "/music/api/v1/static/cover", params=params,
+                headers=copy_incoming_headers(request),
+            )
+            mime = _sniff_image_mime(fetched.content)
+            if fetched.status_code == 200 and mime:
+                response = Response(content=fetched.content, media_type=mime)
+        return response, ""
+    except Exception as exc:  # noqa: BLE001
+        # 单个候选失败不影响其他候选，由竞速循环继续尝试下一个。
+        logger.debug("playlist cover candidate failed (%s): %s", kind, type(exc).__name__)
+        return None, ""
+
+
+async def _race_playlist_cover_candidates(request: Request, candidates: list) -> "tuple[Response | None, str, int]":
+    """错峰竞速取歌单封面，返回 (响应, 胜出的封面直链, 已启动的候选数)。
+
+    首个候选立即开始；它 1.5 秒内没有结果就再启动下一个；总预算 5 秒。先取到图
+    的候选胜出，其余任务立即取消。全部失败返回 (None, "", 已启动的候选数)。
+    """
+    started = time.monotonic()
+    pending: set[asyncio.Task] = set()
+    next_index = 0
+    last_start = started
+    try:
+        while True:
+            now = time.monotonic()
+            remaining = _PLAYLIST_COVER_DEADLINE_S - (now - started)
+            if remaining <= 0:
+                return None, "", next_index
+            # 没有在途候选（首个，或上一个已快速失败）立即启动下一个；
+            # 在途候选超过错峰间隔仍无结果时，并行再启动一个。
+            due = not pending or (now - last_start >= _PLAYLIST_COVER_HEDGE_S)
+            if next_index < len(candidates) and due:
+                kind, value = candidates[next_index]
+                pending.add(asyncio.create_task(_playlist_cover_candidate(request, kind, value)))
+                next_index += 1
+                last_start = time.monotonic()
+                continue
+            if not pending:
+                return None, "", next_index
+            if next_index < len(candidates):
+                wait_s = min(remaining, _PLAYLIST_COVER_HEDGE_S - (now - last_start))
+            else:
+                wait_s = remaining
+            done, pending = await asyncio.wait(
+                pending, timeout=max(wait_s, 0.0), return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in done:
+                response, winner = task.result()
+                if response is not None:
+                    return response, winner, next_index
+    finally:
+        # 已有胜出者、总预算用完或请求被取消：取消其余在途候选。
+        for task in pending:
+            task.cancel()
+
+
 async def _playlist_cover_response(request: Request, guid: str, tracks: list,
                                    cover_url: str = "") -> Response:
+    started = time.monotonic()
     candidates = []
     seen = set()
     for track in ([{"cover_url": cover_url}] if cover_url else []) + list(tracks):
@@ -12871,45 +13577,23 @@ async def _playlist_cover_response(request: Request, guid: str, tracks: list,
             candidates.append(key)
         if len(candidates) == 3:
             break
-    deadline = time.monotonic() + 5.0
-    for index, (kind, value) in enumerate(candidates):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        try:
-            async with asyncio.timeout(remaining / (len(candidates) - index)):
-                if kind == "url":
-                    response = await _proxied_cover_response(value)
-                else:
-                    size = request.query_params.get("size")
-                    response = _official_cover_file_response(value, size)
-                    if response is None:
-                        # 裸曲目 guid（无内嵌图回落形态）：归位到专辑封面资源再试。
-                        # 归位成功后续透传官方也用带前缀引用（官方按前缀定位资源）。
-                        healed = await _album_cover_heal_ref(request, value)
-                        if healed:
-                            value = healed
-                            response = _official_cover_file_response(value, size)
-                    if response is None:
-                        params = {"coverId": value}
-                        if size:
-                            params["size"] = size
-                        fetched = await get_upstream_client(request.app).get(
-                            "/music/api/v1/static/cover", params=params,
-                            headers=copy_incoming_headers(request),
-                        )
-                        mime = _sniff_image_mime(fetched.content)
-                        if fetched.status_code == 200 and mime:
-                            response = Response(content=fetched.content, media_type=mime)
-                if response is not None:
-                    return response
-        except (TimeoutError, httpx.HTTPError):
-            pass
-    if guid not in _COVER_UNRESOLVED_SEEN:
-        if len(_COVER_UNRESOLVED_SEEN) >= 2048:
-            _COVER_UNRESOLVED_SEEN.clear()
-        _COVER_UNRESOLVED_SEEN.add(guid)
-        fn_diag(logger, "playlist_cover_placeholder", guid=guid, candidates=len(candidates))
+    response, winner, started_count = await _race_playlist_cover_candidates(request, candidates)
+    if response is not None:
+        # 公共歌单：胜出的封面直链留存下来，下次不必再从曲目缓存里找。
+        if winner and pubpl.is_public_playlist_guid(guid):
+            pubpl.remember_cover_url(guid, winner)
+        if _diag_due(f"playlist_cover_ok:{guid}"):
+            # host=local 表示取到的是官方本地封面文件，不是网络图片。
+            fn_diag(logger, "playlist_cover_result", guid=guid, result="ok",
+                    host=_cover_host(winner) or "local",
+                    ms=int((time.monotonic() - started) * 1000), tried=started_count)
+        return response
+    # 占位图诊断按歌单每 10 分钟重记一次：同一歌单反复落占位图时能看到最新一次的
+    # 候选数量与耗时，而不是进程生命周期内只出现一次。
+    if _diag_due(f"playlist_cover_placeholder:{guid}"):
+        fn_diag(logger, "playlist_cover_placeholder", guid=guid, candidates=len(candidates),
+                own_cover=bool(cover_url), tracks=len(tracks),
+                ms=int((time.monotonic() - started) * 1000))
     return _placeholder_cover_response(guid)
 
 
@@ -12966,18 +13650,24 @@ async def static_cover(request: Request, subpath: str = ""):
         if not _public_playlist_allowed(user_guid, entry):
             return Response(status_code=404, headers={"Cache-Control": "private, no-store"})
         response = await _playlist_cover_response(
-            request, guid, pubpl.cached_tracks(guid) or [], pubpl.cover_url_for(guid))
+            request, guid, pubpl.cached_tracks(guid) or [],
+            await _public_playlist_cover_url(request, guid, entry))
         response.headers["Cache-Control"] = "private, no-store"
         return response
     # 网易账号歌单封面：登记的封面直链同源直出（兼容重启后反查表未重建的裸假 id）
     nm_pl_id = nmpl.playlist_id_from_cover_request(guid, request.query_params.get("coverId") or subpath)
     if nm_pl_id:
         upstream_client = get_upstream_client(request.app)
-        is_authed, _user_guid, auth_resp = await _probe_upstream_auth(request, upstream_client)
+        is_authed, user_guid, auth_resp = await _probe_upstream_auth(request, upstream_client)
         if not is_authed and auth_resp is not None:
+            auth_resp.headers["Cache-Control"] = "private, no-store"
             return auth_resp
-        return await _playlist_cover_response(
+        if not is_authed or not _netease_account_playlist_allowed(user_guid):
+            return Response(status_code=404, headers={"Cache-Control": "private, no-store"})
+        response = await _playlist_cover_response(
             request, guid, nmpl.cached_tracks(nm_pl_id) or [], nmpl.cover_url_for(nm_pl_id))
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
     if not is_online_guid(guid):
         local_resp = _official_cover_file_response(guid, size=request.query_params.get("size"))
         if local_resp is not None:
@@ -13705,6 +14395,15 @@ def _is_shared_user_guid(user_guid: str) -> bool:
     return str(user_guid or "").strip() in ("", "shared")
 
 
+def _netease_account_playlist_allowed(user_guid: str) -> bool:
+    return (
+        bool(CONF.get("netease_my_playlists"))
+        and _netease_runtime_usable()
+        and not _is_shared_user_guid(user_guid)
+        and user_guid in (CONF.get("netease_playlist_user_guids") or ())
+    )
+
+
 def _recommend_injectable_kinds(user_guid: str) -> list[str]:
     """按用户身份返回可注入（可构建）的推荐歌单类型，注入/生成侧统一判定。
 
@@ -14238,9 +14937,7 @@ async def playlist_list(request: Request):
         return auth_resp or JSONResponse(content=envelope, headers=headers)
 
     kinds = _recommend_injectable_kinds(user_guid)
-    # 网易账号歌单：实例级内容（同热门推荐），shared 会话同样可见；
-    # 网易云歌单常驻生效时即使当前音源不是网易盒子也注入（issue #38）
-    nm_on = bool(CONF.get("netease_my_playlists")) and _netease_runtime_usable()
+    nm_on = _netease_account_playlist_allowed(user_guid)
     public_on = bool(CONF.get("public_playlists_enabled"))
     if not kinds and not nm_on and not public_on:
         # 两个推荐开关全关（或 shared 会话无任何可注入类型）且账号歌单关闭：不注入
@@ -14357,8 +15054,11 @@ async def playlist_detail(request: Request):
         return JSONResponse(content={"code": 0, "msg": "ok", "data": card})
     nm_pl_id = nmpl.nm_playlist_id_from_guid(guid) or nmpl.nm_playlist_id_from_guid(resolve_real_guid(guid))
     if nm_pl_id:
-        # 网易账号歌单：只读虚拟歌单，卡片从摘要（内存→磁盘）取；trackCount 用
-        # 已缓存曲目数更准（可播过滤后可能少于网易侧计数）
+        is_authed, user_guid, auth_resp = await _probe_upstream_auth(request, get_upstream_client(request.app))
+        if not is_authed and auth_resp is not None:
+            return auth_resp
+        if not is_authed or not _netease_account_playlist_allowed(user_guid):
+            return JSONResponse(content={"code": -1, "msg": "playlist not found", "data": None})
         card = nmpl.card_for(nm_pl_id)
         if card is None:
             return JSONResponse(content={"code": -1, "msg": "playlist not found", "data": None})
@@ -14476,14 +15176,15 @@ async def playlist_batch_detail(request: Request):
         rec = _playlist_public_fields(bundle.get("playlist") or {}, bundle.get("tracks") or [])
         rec["trackCount"] = len(bundle.get("tracks") or [])
         recs.append(_align_playlist_card_guid(rec, requested_by_real.get(g, g)))
-    for pid in nm_ids:
-        card = nmpl.card_for(pid)
-        if card is not None:
-            tracks = nmpl.cached_tracks(pid)
-            if tracks is not None:
-                card = {**card, "trackCount": len(tracks)}
-            real_g = str(card.get("guid") or "")
-            recs.append(_align_playlist_card_guid(card, requested_by_real.get(real_g, real_g)))
+    if nm_ids and is_authed and _netease_account_playlist_allowed(user_guid):
+        for pid in nm_ids:
+            card = nmpl.card_for(pid)
+            if card is not None:
+                tracks = nmpl.cached_tracks(pid)
+                if tracks is not None:
+                    card = {**card, "trackCount": len(tracks)}
+                real_g = str(card.get("guid") or "")
+                recs.append(_align_playlist_card_guid(card, requested_by_real.get(real_g, real_g)))
     for g in public_ids:
         entry = pubpl.entry_from_guid(g)
         if entry is None or not _public_playlist_allowed(user_guid, entry):
@@ -14562,6 +15263,8 @@ async def playlist_track_list(request: Request):
         is_authed, user_guid, auth_resp = await _probe_upstream_auth(request, upstream_client)
         if not is_authed and auth_resp is not None:
             return auth_resp
+        if not is_authed or not _netease_account_playlist_allowed(user_guid):
+            return JSONResponse(content={"code": -1, "msg": "playlist not found", "data": None})
         tracks = dailyrec.stamp_playlist_tracks(
             await nmpl.load_tracks(get_netease_client(request.app), nm_pl_id, build_online_track)
         )
@@ -15057,14 +15760,28 @@ def _album_list_obj(album_guid: str, album_name: str, artist: str, cover_ref: st
 _ARTIST_SEARCH_LIMIT = 10
 
 
+def _artist_count(*values: Any) -> int | None:
+    for value in values:
+        if type(value) is int and value >= 0:
+            return value
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value):
+            return int(value)
+    return None
+
+
+def _artist_public_card(row: dict) -> dict:
+    return dict(row, trackCount=_artist_count(row.get("trackCount")) or 0,
+                albumCount=_artist_count(row.get("albumCount")) or 0)
+
+
 def _artist_list_obj(
     source: str,
     platform: str,
     artist_id: str,
     name: str,
     cover_url: str = "",
-    album_count: int = 0,
-    track_count: int = 0,
+    album_count: Any = None,
+    track_count: Any = None,
 ) -> dict:
     real = artist_real_guid(source, platform, artist_id)
     fake = register_fake_artist(
@@ -15079,8 +15796,8 @@ def _artist_list_obj(
         "guid": fake,
         "name": name,
         "coverId": fake,
-        "albumCount": int(album_count or 0),
-        "trackCount": int(track_count or 0),
+        "albumCount": _artist_count(album_count),
+        "trackCount": _artist_count(track_count),
     }
 
 
@@ -15124,8 +15841,8 @@ async def _netease_artist_search_rows(keyword: str, limit: int) -> list[dict]:
         out.append(_artist_list_obj(
             "netease", "", artist_id, name,
             str(row.get("picUrl") or row.get("img1v1Url") or ""),
-            row.get("albumSize") or row.get("albumCount") or 0,
-            row.get("musicSize") or row.get("trackCount") or 0,
+            _artist_count(row.get("albumSize"), row.get("albumCount")),
+            _artist_count(row.get("musicSize"), row.get("trackCount")),
         ))
         if len(out) >= limit:
             break
@@ -15157,7 +15874,7 @@ async def _lx_artist_search_rows(keyword: str, limit: int) -> list[dict]:
     rows = body.get("items") if isinstance(body, dict) else None
     if not isinstance(rows, list):
         return []
-    out: list[dict] = []
+    by_platform: dict[str, list[dict]] = {platform: [] for platform in platforms}
     seen: set[tuple[str, str]] = set()
     for row in rows:
         if not isinstance(row, dict):
@@ -15169,13 +15886,11 @@ async def _lx_artist_search_rows(keyword: str, limit: int) -> list[dict]:
         if platform not in platforms or not artist_id or not name or identity in seen:
             continue
         seen.add(identity)
-        out.append(_artist_list_obj(
+        by_platform[platform].append(_artist_list_obj(
             "lx", platform, artist_id, name, str(row.get("pic_url") or ""),
-            row.get("album_count") or 0, row.get("track_count") or 0,
+            row.get("album_count"), row.get("track_count"),
         ))
-        if len(out) >= limit:
-            break
-    return out
+    return _interleave_online_rows(list(by_platform.values()), limit)
 
 
 def _interleave_online_rows(parts: list[list[dict]], limit: int) -> list[dict]:
@@ -15204,8 +15919,8 @@ def _interleave_online_rows(parts: list[list[dict]], limit: int) -> list[dict]:
 
 async def _online_artist_search(keyword: str, limit: int) -> list[dict]:
     netease_rows, lx_rows = await asyncio.gather(
-        _netease_artist_search_rows(keyword, limit),
-        _lx_artist_search_rows(keyword, limit),
+        _artist_optional(_netease_artist_search_rows(keyword, limit), 7.5, []),
+        _artist_optional(_lx_artist_search_rows(keyword, limit), 7.5, []),
         return_exceptions=True,
     )
     parts: list[list[dict]] = []
@@ -15223,9 +15938,13 @@ _ARTIST_POOL_TTL_S = 120.0
 _ARTIST_POOL_ERR_TTL_S = 5.0
 _ARTIST_POOL_MAX_ENTRIES = 64
 _ARTIST_POOL_MAX_BUILDERS = 8
+# 首个搜索请求的等待上限，与加入合并核验之前一致：核验与合并目录在后台任务里继续
+# 构建，超时先返回未合并的结果，后续请求再拿到合并后的结果。
 _ARTIST_POOL_WAIT_S = 8.0
 _ARTIST_POOL_BUILD_TIMEOUT_S = 8.0
-_artist_pool_cache: "OrderedDict[str, dict]" = OrderedDict()
+# 外部公开库核验只等有限时间；超时后查询在后台继续并写入缓存，下次搜索直接复用。
+_ARTIST_PUBLIC_WAIT_S = 5.0
+_artist_pool_cache: OrderedDict[tuple, dict] = OrderedDict()
 _artist_pool_lock = asyncio.Lock()
 
 
@@ -15242,48 +15961,68 @@ def _sweep_artist_pool(now: float) -> None:
         _artist_pool_cache.popitem(last=False)
 
 
-async def _build_paged_artist_pool(keyword: str, entry: dict) -> None:
+async def _build_paged_artist_pool(request: Request, keyword: str, user_guid: str, entry: dict,
+                                   official: list[dict], total: int, start: int) -> None:
+    items: list[dict] = []
+    overlays = {}
     try:
-        items = await asyncio.wait_for(
-            _online_artist_search(keyword, _ARTIST_SEARCH_LIMIT),
-            timeout=_ARTIST_POOL_BUILD_TIMEOUT_S,
+        items = await _artist_optional(
+            _online_artist_search(keyword, _ARTIST_SEARCH_LIMIT), _ARTIST_POOL_BUILD_TIMEOUT_S, [],
         )
+        # 在线结果先落池：核验还没完成时，等待超时的请求也能拿到未合并的在线歌手。
+        entry["online"] = items
+        items, overlays = await _prepare_artist_search(request, user_guid, items, official, total, start)
     except asyncio.CancelledError:
         raise
     except Exception as error:
-        logger.debug("paged artist pool build failed for %r: %s", keyword, error)
-        items = []
+        # 合并核验只是在线搜索的增强：核验出错时退回未合并的在线结果，不整组清空。
+        logger.warning("artist search merge skipped: %s", type(error).__name__)
+        overlays = {}
+        items = [_artist_public_card(row) for row in items]
     entry["items"] = items
+    entry["overlays"] = overlays
     entry["expires"] = asyncio.get_running_loop().time() + (
         _ARTIST_POOL_TTL_S if items else _ARTIST_POOL_ERR_TTL_S)
     entry["task"] = None
 
 
-async def _get_paged_artist_pool(request: Request, keyword: str) -> list[dict]:
-    if not keyword:
-        return []
-    key = _search_scope(request) + ":" + keyword
+async def _get_paged_artist_pool(request: Request, keyword: str, user_guid: str,
+                                 official: list[dict], total: int, start: int) -> tuple[list[dict], dict]:
+    key = (_search_scope(request), user_guid, keyword, total)
     now = asyncio.get_running_loop().time()
     async with _artist_pool_lock:
         _sweep_artist_pool(now)
         entry = _artist_pool_cache.get(key)
         if entry is not None and entry.get("task") is None:
             if now < entry.get("expires", 0.0):
-                return entry.get("items") or []
+                return entry["items"], entry["overlays"]
             _artist_pool_cache.pop(key, None)
             entry = None
         if entry is None:
             if sum(1 for item in _artist_pool_cache.values() if item.get("task")) >= _ARTIST_POOL_MAX_BUILDERS:
-                return []
+                return [], {}
             entry = {"task": None, "items": [], "expires": 0.0}
             _artist_pool_cache[key] = entry
-            entry["task"] = asyncio.create_task(_build_paged_artist_pool(keyword, entry))
+            entry["task"] = asyncio.create_task(
+                _build_paged_artist_pool(request, keyword, user_guid, entry, official, total, start),
+            )
         task = entry["task"]
     try:
         await asyncio.wait_for(asyncio.shield(task), timeout=_ARTIST_POOL_WAIT_S)
     except asyncio.TimeoutError:
-        return []
-    return entry.get("items") or []
+        return [_artist_public_card(row) for row in entry.get("online") or []], {}
+    return entry["items"], entry["overlays"]
+
+
+async def _artist_search_results(request: Request, keyword: str, official: list[dict],
+                                 total: int, start: int) -> tuple[list[dict], list[dict], Response | None]:
+    if not keyword:
+        return official, [], None
+    is_authed, user_guid, auth_response = await _probe_upstream_auth(request, get_upstream_client(request.app))
+    if not is_authed or not user_guid or user_guid == "shared":
+        return official, [], auth_response
+    pool, overlays = await _get_paged_artist_pool(request, keyword, user_guid, official, total, start)
+    return [dict(row, **overlays.get(row.get("guid"), {})) for row in official], pool, None
 
 
 async def _search_artist_paged(
@@ -15306,17 +16045,11 @@ async def _search_artist_paged(
         data["total"] = official_total
         return JSONResponse(content=disguise_client_json(envelope), headers=headers)
 
-    pool: list[dict] = []
-    if keyword:
-        try:
-            is_authed, user_guid, auth_response = await _probe_upstream_auth(
-                request, get_upstream_client(request.app))
-        except Exception:
-            is_authed, user_guid, auth_response = False, "", None
-        if not is_authed and auth_response is not None:
-            return auth_response
-        if is_authed and user_guid and user_guid != "shared":
-            pool = await _get_paged_artist_pool(request, keyword)
+    official, pool, auth_response = await _artist_search_results(
+        request, keyword, official, official_total, start,
+    )
+    if auth_response is not None:
+        return auth_response
     lo, hi = playlistsearch.online_bounds(page, size, official_total)
     data["list"] = official + pool[lo:hi]
     data["total"] = official_total + len(pool)
@@ -15346,32 +16079,19 @@ async def search_artist(request: Request, subpath: str = ""):
             return await _search_artist_paged(request, envelope, headers, keyword, page, size)
         return JSONResponse(content=disguise_client_json(envelope), headers=headers)
 
-    online: list[dict] = []
-    if keyword:
-        try:
-            is_authed, user_guid, auth_response = await _probe_upstream_auth(
-                request, get_upstream_client(request.app))
-        except Exception:
-            is_authed, user_guid, auth_response = False, "", None
-        if not is_authed and auth_response is not None:
-            return auth_response
-        if is_authed and user_guid and user_guid != "shared":
-            try:
-                online = await asyncio.wait_for(
-                    _online_artist_search(keyword, _ARTIST_SEARCH_LIMIT), timeout=8.0)
-            except asyncio.TimeoutError:
-                logger.debug("online artist search timed out for %r", keyword)
-            except Exception as error:
-                logger.warning("online artist search failed: %s", error)
-    if online:
-        data = envelope.get("data")
+    data = envelope.get("data")
+    rows = data.get("list") if isinstance(data, dict) else None
+    official = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    total = data.get("total") if isinstance(data, dict) else None
+    total = total if type(total) is int and total >= len(official) else len(official)
+    official, online, auth_response = await _artist_search_results(request, keyword, official, total, 0)
+    if auth_response is not None:
+        return auth_response
+    if isinstance(rows, list) or online:
         if not isinstance(data, dict):
-            data = {"list": [], "total": 0}
-            envelope["data"] = data
-        rows = data.get("list") if isinstance(data.get("list"), list) else []
-        data["list"] = rows + online
-        total = data.get("total")
-        data["total"] = (total if isinstance(total, int) else len(rows)) + len(online)
+            data = envelope["data"] = {}
+        data["list"] = official + online
+        data["total"] = total + len(online)
     return JSONResponse(content=disguise_client_json(envelope), headers=headers)
 
 
@@ -15389,24 +16109,90 @@ async def _artist_source_payload(
     return {}
 
 
-async def _native_artist_payload(entry: dict) -> dict | None:
-    source = str(entry.get("source") or "")
-    platform = str(entry.get("platform") or "").lower()
-    artist_id = str(entry.get("artist_id") or "").strip()
-    if not artist_id:
+def _artist_io_gate(application) -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    state = application.state
+    if getattr(state, "artist_io_loop", None) is not loop:
+        state.artist_io_loop = loop
+        state.artist_io_gate = asyncio.Semaphore(4)
+    return state.artist_io_gate
+
+
+async def _artist_official_data(request: Request, path: str, params) -> dict:
+    try:
+        headers = copy_incoming_headers(request)
+        if "authx" in headers:
+            headers["authx"] = authx_header(path)
+        async with _artist_io_gate(request.app):
+            response = await get_upstream_client(request.app).get(
+                path, headers=headers, params=params, timeout=5.0,
+            )
+        body = response.json()
+        if (response.status_code == 200 and isinstance(body, dict) and body.get("code") == 0
+                and isinstance(body.get("data"), dict)):
+            return body["data"]
+    except (httpx.HTTPError, ValueError):
+        pass
+    return {}
+
+
+def _artist_provider(entry: dict) -> tuple[str, str, str] | None:
+    source, platform, artist_id = (str(entry.get(key) or "")
+                                  for key in ("source", "platform", "artist_id"))
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", artist_id) or artist_id == "0":
         return None
+    if source == "netease" and not platform and CONF.get("netease_enabled") and _netease_runtime_usable():
+        return source, platform, artist_id
+    if source == "lx" and CONF.get("lx_enabled") and platform in _lx_catalog_platforms():
+        return source, platform, artist_id
+    return None
+
+
+async def _artist_online_page(application, entry: dict, kind: str,
+                              page: int, size: int, order: str = "hot") -> dict:
+    provider = _artist_provider(entry)
+    if not provider:
+        return {}
+    source, platform, artist_id = provider
+    params: dict[str, int | str] = {"page": page, "limit": size}
+    if kind == "tracks":
+        params["order"] = order
+    if source == "netease":
+        params["offset"] = (page - 1) * size
+        client = get_netease_client(application)
+        path = f"/api/v1/artist/{artist_id}/{kind}"
+    else:
+        params.update(source=platform, id=artist_id)
+        client = get_lx_client(application)
+        path = f"/api/v1/catalog/artist/{kind}"
+    async with _artist_io_gate(application):
+        body = await _artist_source_payload(client, path, params, 20.0 if source == "netease" else 25.0)
+    return dict(body, rows=body.get("data" if source == "netease" else "items"))
+
+
+def _artist_online_track_count(entry: dict, body: dict, reported: int | None = None) -> int | None:
+    rows, total = body.get("rows"), _artist_count(body.get("total"))
+    if not isinstance(rows, list) or total is None or total < len(rows):
+        return None
+    if entry["source"] == "lx" and body.get("complete") is not True and total != reported:
+        return None
+    return total
+
+
+async def _native_artist_payload(entry: dict) -> dict | None:
+    provider = _artist_provider(entry)
+    if not provider:
+        return None
+    source, platform, artist_id = provider
     client = get_netease_client(app) if source == "netease" else get_lx_client(app)
     if source == "netease":
-        if not (CONF.get("netease_enabled") and _netease_runtime_usable()):
-            return None
         path = f"/api/v1/artist/{artist_id}"
         params: dict = {"limit": 1}
-    elif source == "lx" and platform in _lx_catalog_platforms():
+    else:
         path = "/api/v1/catalog/artist"
         params = {"source": platform, "id": artist_id}
-    else:
-        return None
-    body = await _artist_source_payload(client, path, params, 10.0)
+    async with _artist_io_gate(app):
+        body = await _artist_source_payload(client, path, params, 10.0)
     artist = body.get("artist")
     if not isinstance(artist, dict) or not artist.get("id"):
         return None
@@ -15422,13 +16208,627 @@ async def _native_artist_payload(entry: dict) -> dict | None:
         return _artist_list_obj(
             source, platform, artist_id, name,
             str(artist.get("picUrl") or artist.get("img1v1Url") or ""),
-            artist.get("albumSize") or 0, artist.get("musicSize") or 0,
+            artist.get("albumSize"), artist.get("musicSize"),
         )
     return _artist_list_obj(
         "lx", platform, str(artist.get("id")), str(artist.get("name") or ""),
-        str(artist.get("pic_url") or ""), artist.get("album_count") or 0,
-        artist.get("track_count") or 0,
+        str(artist.get("pic_url") or ""), artist.get("album_count"),
+        artist.get("track_count"),
     )
+
+
+async def _enrich_artist_card(application, row: dict, entry: dict, *, detail: dict | None = None) -> dict:
+    if row.get("trackCount") and row.get("albumCount") is not None:
+        return row
+    if detail is None:
+        detail = await _native_artist_payload(entry) or {}
+    albums = _artist_count(row.get("albumCount"), detail.get("albumCount"))
+    tracks = row.get("trackCount") or detail.get("trackCount")
+    if not tracks:
+        body = await _artist_online_page(application, entry, "tracks", 1, 1)
+        tracks = _artist_online_track_count(entry, body)
+    return dict(row, trackCount=tracks, albumCount=albums)
+
+
+def _artist_catalog_identity(entry: dict) -> tuple[str, str]:
+    source, platform, artist_id = (entry[key] for key in ("source", "platform", "artist_id"))
+    if (source == "netease" or platform == "wy") and re.fullmatch(r"[1-9][0-9]*", artist_id):
+        return "wy", artist_id
+    return platform or source, artist_id
+
+
+def _artist_provider_rank(entry: dict) -> int:
+    return {("netease", ""): 0, ("lx", "wy"): 1, ("lx", "tx"): 2}[(entry["source"], entry["platform"])]
+
+
+def _artist_recording(row: dict, subject: str, artist_id: str, *, online: bool) -> tuple | None:
+    title = localmatch.title_key(row.get("title") or "")
+    album = localmatch.title_key(_album_name_from_obj(row))
+    if not title or not album:
+        return None
+    credits = row.get("artists")
+    if isinstance(credits, list) and credits:
+        if any(not isinstance(credit, dict) or not credit.get("name") for credit in credits):
+            return None
+        names = tuple(sorted(localmatch.normalize_text(credit["name"]) for credit in credits))
+        subject_ids = {str(credit.get("id" if online else "guid") or "")
+                       for credit in credits if localmatch.normalize_text(credit["name"]) == subject}
+        subject_ids.difference_update(("", "0", "None"))
+        if subject_ids and subject_ids != {artist_id}:
+            return None
+    else:
+        names = tuple(sorted(localmatch.split_artist_set(row.get("artist") or "")))
+        if online and row.get("artist_id") not in (None, "", "0", 0, artist_id):
+            return None
+    if subject not in names or names.count(subject) != 1:
+        return None
+    spec = row.get("audioSpec")
+    try:
+        duration = float(row.get("duration_s") or 0) if online else float(
+            row.get("duration") or row.get("durationMs") or row.get("duration_ms")
+            or (spec.get("duration") if isinstance(spec, dict) else 0) or 0) / 1000
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(duration) or duration <= 0:
+        return None
+    return (title, album, names, localmatch.normalize_text(row.get("version") or "")), duration
+
+
+def _artist_recording_pairs(local: list[dict], online: list[dict],
+                            card: dict, entry: dict, *, solo: bool = False) -> dict[int, int]:
+    subject = localmatch.normalize_text(card.get("name") or "")
+    local_groups: dict[tuple, list[tuple[int, float]]] = {}
+    online_groups: dict[tuple, list[tuple[int, float]]] = {}
+    for rows, groups, artist_id, is_online in (
+        (local, local_groups, card["guid"], False),
+        (online, online_groups, entry["artist_id"], True),
+    ):
+        for index, row in enumerate(rows):
+            recording = _artist_recording(row, subject, artist_id, online=is_online)
+            if recording is None:
+                continue
+            key, duration = recording
+            if not solo or key[2] == (subject,):
+                groups.setdefault(key, []).append((index, duration))
+    pairs = {}
+    for key, candidates in online_groups.items():
+        targets = local_groups.get(key, [])
+        if not targets or max(len(candidates), len(targets)) > 32:
+            continue
+        for remote_index, remote_duration in candidates:
+            matches = [(index, duration) for index, duration in targets
+                       if abs(duration - remote_duration) <= 2]
+            if len(matches) == 1:
+                local_index, local_duration = matches[0]
+                if sum(abs(duration - local_duration) <= 2 for _, duration in candidates) == 1:
+                    pairs[remote_index] = local_index
+    return pairs
+
+
+def _artist_identity_proven(card: dict, entry: dict, local: list[dict], online: list[dict],
+                            trusted_ids: frozenset[tuple[str, str]] = frozenset()) -> bool:
+    subject = localmatch.normalize_text(card.get("name") or "")
+    if not subject or subject != localmatch.normalize_text(entry.get("name") or ""):
+        return False
+    pairs = _artist_recording_pairs(local, online, card, entry, solo=True)
+    if pairs and _artist_catalog_identity(entry) in trusted_ids:
+        return True
+    titles = {localmatch.title_key(online[index]["title"]) for index in pairs}
+    albums = {localmatch.title_key(_album_name_from_obj(online[index])) for index in pairs}
+    return len(titles) >= 3 and len(albums) >= 2
+
+
+def _artist_verified_edges(matches: dict[tuple[str, str], set[str]]) -> set[tuple[tuple[str, str], str]]:
+    inverse: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for identity, local_guids in matches.items():
+        for guid in local_guids:
+            inverse.setdefault((identity[0], guid), set()).add(identity)
+    return {(identity, guid) for identity, local_guids in matches.items() if len(local_guids) == 1
+            for guid in local_guids if len(inverse[identity[0], guid]) == 1}
+
+
+_ARTIST_CATALOG_PAGE_SIZE = 100
+_ARTIST_TRACK_LIMIT = 2000
+_ARTIST_ALBUM_LIMIT = 200
+_ARTIST_MERGE_PATH = os.path.join(_HOME, "cache", "artist_merge_bindings.json")
+_ARTIST_MERGE_TTL = 86400
+# 合并目录在内存中的有效期。重建需逐页拉取本地与在线曲目（实测 2–5 秒），有效期太短
+# 会让每次隔一会儿再打开歌手都要等重建；曲库变化后最迟这段时间内或下次搜索时刷新。
+_ARTIST_CATALOG_TTL_S = 1800.0
+_artist_public_builders: dict[str, asyncio.Task] = {}
+_artist_merge_bindings: dict[str, dict] | None = None
+_artist_catalogs: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+_artist_catalog_builders: dict[str, asyncio.Task] = {}
+
+
+async def _artist_local_page(request: Request, guid: str, kind: str, page: int,
+                             size: int = _ARTIST_CATALOG_PAGE_SIZE) -> dict:
+    path = f"/music/api/v1/{kind}/artist-detail/list"
+    params = {"artistGUID": guid, "page": page, "size": size}
+    return await _artist_official_data(request, path, params)
+
+
+def _artist_track_isrc(track_guid: str, artist_guid: str) -> str:
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", track_guid) or not re.fullmatch(r"[0-9a-fA-F]{32}", artist_guid):
+        return ""
+    try:
+        with dailyrec._music_db(str(CONF["music_db"])) as conn:
+            row = conn.execute(
+                "SELECT t.isrc FROM track t JOIN track_artist ta ON ta.track_id=t.id "
+                "JOIN artist a ON a.id=ta.artist_id WHERE t.guid=? AND a.guid=? "
+                "AND t.is_audio_file_deleted=0 AND t.is_admin_deleted=0",
+                (track_guid, artist_guid),
+            ).fetchone()
+        return artist_identity.normalize_isrc(row[0]) if row else ""
+    except (OSError, sqlite3.Error):
+        return ""
+
+
+async def _artist_public_evidence(card: dict, page: dict) -> frozenset[tuple[str, str]]:
+    rows = page.get("list")
+    if not isinstance(rows, list) or not 0 < len(rows) <= 2 or page.get("total") != len(rows):
+        return frozenset()
+    subject = localmatch.normalize_text(card.get("name") or "")
+    evidence = []
+    for track in rows:
+        if not isinstance(track, dict):
+            continue
+        recording = _artist_recording(track, subject, card["guid"], online=False)
+        if recording is None or recording[0][2] != (subject,):
+            continue
+        isrc = artist_identity.normalize_isrc(track.get("isrc"))
+        if not isrc:
+            isrc = await asyncio.to_thread(_artist_track_isrc, str(track.get("guid") or ""), card["guid"])
+        if isrc:
+            result = await artist_identity.public_artist_ids(isrc)
+            if result and localmatch.title_key(result[0]) == recording[0][0]:
+                evidence.append(result[1])
+    return frozenset.intersection(*evidence) if evidence else frozenset()
+
+
+async def _trusted_artist_ids(card: dict, page: dict) -> frozenset[tuple[str, str]]:
+    """外网核验限时等待：等不到就按无外部证据处理，同一歌手的查询在后台继续。"""
+    guid = card["guid"]
+
+    def finished(task: asyncio.Task) -> None:
+        _artist_public_builders.pop(guid, None)
+        if not task.cancelled() and task.exception() is not None:
+            logger.debug("artist public evidence failed: %s", type(task.exception()).__name__)
+
+    task = _artist_public_builders.get(guid)
+    if task is None:
+        task = asyncio.create_task(_artist_public_evidence(card, page))
+        _artist_public_builders[guid] = task
+        task.add_done_callback(finished)
+    try:
+        async with asyncio.timeout(_ARTIST_PUBLIC_WAIT_S):
+            return await asyncio.shield(task)
+    except TimeoutError:
+        return frozenset()
+
+
+def _artist_track_infos(entry: dict, rows: list) -> list[dict]:
+    if entry["source"] == "netease":
+        return [info for row in rows if isinstance(row, dict)
+                for info in [_netease_artist_track_info(row)] if info]
+    return [row for row in rows if isinstance(row, dict)
+            and row.get("id") and str(row.get("lx_source") or "").lower() == entry["platform"]]
+
+
+def _artist_album_id(row: dict, *, online: bool) -> str:
+    value = (row.get("album_id") or row.get("id")) if online else row.get("guid")
+    return str(value or "")
+
+
+async def _collect_artist_pages(fetch: Callable, first: dict, rows_key: str,
+                                id_of: Callable, limit: int) -> list[dict] | None:
+    total = first.get("total")
+    if type(total) is not int or not 0 <= total <= limit:
+        return None
+    size = _ARTIST_CATALOG_PAGE_SIZE
+    page_count = max(1, (total + size - 1) // size)
+    if not isinstance(first.get(rows_key), list) or len(first[rows_key]) != min(total, size):
+        return None
+    pages = [first, *await asyncio.gather(*(fetch(page) for page in range(2, page_count + 1)))]
+    rows = []
+    seen = set()
+    for page, payload in enumerate(pages):
+        part = payload.get(rows_key)
+        if (payload.get("total") != total or not isinstance(part, list)
+                or len(part) != min(total - page * size, size)):
+            return None
+        for row in part:
+            key = id_of(row) if isinstance(row, dict) else None
+            if not key or key in ("0", "None") or key in seen:
+                return None
+            seen.add(key)
+            rows.append(row)
+    return rows
+
+
+def _artist_album_groups(tracks: list[dict], *, online: bool) -> dict[str, set[int]]:
+    groups: dict[str, set[int]] = {}
+    for index, row in enumerate(tracks):
+        album = row.get("album")
+        key = row.get("album_id") if online else album.get("guid") if isinstance(album, dict) else None
+        if key:
+            groups.setdefault(str(key), set()).add(index)
+    return groups
+
+
+def _artist_duplicate_albums(local_albums: list[dict], online_albums: list[dict],
+                             local_tracks: list[dict], online_tracks: list[dict],
+                             pairs: dict[int, int], subject: str) -> set[str]:
+    def compatible_credits(album):
+        credits = album.get("artists")
+        names = ({localmatch.normalize_text(credit["name"]) for credit in credits
+                  if isinstance(credit, dict) and credit.get("name")} if isinstance(credits, list)
+                 else localmatch.split_artist_set(album.get("artist") or album.get("artistName") or ""))
+        return not names or names == {subject}
+
+    local_groups = _artist_album_groups(local_tracks, online=False)
+    online_groups = _artist_album_groups(online_tracks, online=True)
+    local_editions: dict[tuple, list[str]] = {}
+    for album in local_albums:
+        guid = album["guid"]
+        tracks = local_groups.get(guid, set())
+        title = localmatch.title_key(album.get("name") or "")
+        if (tracks and title and compatible_credits(album)
+                and _artist_count(album.get("trackCount")) == len(tracks)):
+            local_editions.setdefault((title, frozenset(tracks)), []).append(guid)
+    candidates: dict[tuple, list[str]] = {}
+    for album in online_albums:
+        album_id = _artist_album_id(album, online=True)
+        tracks = online_groups.get(album_id, set())
+        title = localmatch.title_key(album.get("name") or album.get("album_name") or "")
+        if (tracks and title and compatible_credits(album) and tracks <= pairs.keys()
+                and _artist_count(album.get("track_count"), album.get("size")) == len(tracks)):
+            key = (title, frozenset(pairs[index] for index in tracks))
+            candidates.setdefault(key, []).append(album_id)
+    return {ids[0] for key, ids in candidates.items()
+            if len(ids) == 1 and len(local_editions.get(key, ())) == 1}
+
+
+async def _build_artist_catalog(request: Request, card: dict, entry: dict,
+                                local_first: dict, online_first: dict,
+                                reported_tracks: int | None = None,
+                                trusted_ids: frozenset[tuple[str, str]] = frozenset()) -> dict | None:
+    guid = card["guid"]
+    size = _ARTIST_CATALOG_PAGE_SIZE
+    online_total = _artist_online_track_count(entry, online_first, reported_tracks)
+    if online_total is None or online_total > _ARTIST_TRACK_LIMIT:
+        return None
+    local_album_first, online_album_first = await asyncio.gather(
+        _artist_local_page(request, guid, "album", 1),
+        _artist_online_page(request.app, entry, "albums", 1, size),
+    )
+    if entry["source"] == "lx" and online_album_first.get("total_known") is not True:
+        return None
+    local_tracks, local_albums, online_rows, online_albums = await asyncio.gather(
+        _collect_artist_pages(lambda page: _artist_local_page(request, guid, "track", page),
+                              local_first, "list", lambda row: row.get("guid"), _ARTIST_TRACK_LIMIT),
+        _collect_artist_pages(lambda page: _artist_local_page(request, guid, "album", page),
+                              local_album_first, "list", lambda row: row.get("guid"), _ARTIST_ALBUM_LIMIT),
+        _collect_artist_pages(lambda page: _artist_online_page(request.app, entry, "tracks", page, size),
+                              online_first, "rows", lambda row: row.get("id") or row.get("song_id"),
+                              _ARTIST_TRACK_LIMIT),
+        _collect_artist_pages(lambda page: _artist_online_page(request.app, entry, "albums", page, size),
+                              online_album_first, "rows", lambda row: _artist_album_id(row, online=True),
+                              _ARTIST_ALBUM_LIMIT),
+    )
+    if any(rows is None for rows in (local_tracks, local_albums, online_rows, online_albums)):
+        return None
+    online_tracks = _artist_track_infos(entry, online_rows)
+    if (len(online_tracks) != len(online_rows) or any(not row.get("title") for row in online_tracks)
+            or not _artist_identity_proven(card, entry, local_tracks, online_tracks, trusted_ids)):
+        return None
+    if entry["source"] == "netease":
+        valid_album = lambda row: _normalize_netease_album_row(row) is not None
+    else:
+        valid_album = lambda row: (bool(row.get("name") and row.get("id"))
+                                   and row.get("lx_source", entry["platform"]) == entry["platform"])
+    if not all(valid_album(row) for row in online_albums):
+        return None
+    pairs = _artist_recording_pairs(local_tracks, online_tracks, card, entry)
+    album_duplicates = _artist_duplicate_albums(
+        local_albums, online_albums, local_tracks, online_tracks, pairs,
+        localmatch.normalize_text(card["name"]),
+    )
+    retained_tracks = [row for index, row in enumerate(online_tracks) if index not in pairs]
+    retained_albums = [row for row in online_albums if _artist_album_id(row, online=True) not in album_duplicates]
+    track_count = len(local_tracks) + len(retained_tracks)
+    album_count = len(local_albums) + len(retained_albums)
+    if track_count > _ARTIST_TRACK_LIMIT or album_count > _ARTIST_ALBUM_LIMIT:
+        return None
+    return {"card": dict(card, trackCount=track_count, albumCount=album_count), "provider": entry,
+            "track": (local_tracks, retained_tracks), "album": (local_albums, retained_albums)}
+
+
+async def _artist_optional(awaitable, timeout: float, fallback):
+    try:
+        async with asyncio.timeout(timeout):
+            return await awaitable
+    except (httpx.HTTPError, TimeoutError, ValueError):
+        return fallback
+
+
+def _artist_merge_key(user_guid: str, guid: str) -> str:
+    return hashlib.sha256(json.dumps([user_guid, guid, _source_config()], sort_keys=True).encode()).hexdigest()
+
+
+def _load_artist_merge_bindings() -> dict[str, dict]:
+    global _artist_merge_bindings
+    if _artist_merge_bindings is not None:
+        return _artist_merge_bindings
+    _artist_merge_bindings = {}
+    try:
+        with open(_ARTIST_MERGE_PATH, encoding="utf-8") as handle:
+            data = json.loads(handle.read(1024 * 1024))
+    except (OSError, ValueError):
+        return _artist_merge_bindings
+    if not isinstance(data, dict):
+        return _artist_merge_bindings
+    now = time.time()
+    for key, record in list(data.items())[-_ARTIST_SEARCH_REGISTRY_MAX:]:
+        if not isinstance(record, dict) or not re.fullmatch(r"[0-9a-f]{64}", key):
+            continue
+        guid, name, provider, expires = (record.get(field) for field in ("guid", "name", "provider", "expires"))
+        if (not isinstance(guid, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", guid)
+                or not isinstance(name, str) or not 0 < len(name) <= 256
+                or not isinstance(provider, dict) or type(expires) is not int
+                or not now < expires <= now + _ARTIST_MERGE_TTL):
+            continue
+        source, platform, artist_id = (provider.get(field) for field in ("source", "platform", "artist_id"))
+        if (source, platform) not in (("netease", ""), ("lx", "wy"), ("lx", "tx")):
+            continue
+        if not isinstance(artist_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", artist_id):
+            continue
+        _artist_merge_bindings[key] = {
+            "guid": guid, "name": name, "expires": expires,
+            "provider": {"source": source, "platform": platform, "artist_id": artist_id, "name": name},
+        }
+    return _artist_merge_bindings
+
+
+def _remember_artist_catalog(user_guid: str, catalog: dict) -> None:
+    card, provider = catalog["card"], catalog["provider"]
+    guid, name = card["guid"], card["name"]
+    key = _artist_merge_key(user_guid, guid)
+    _artist_catalogs[key] = (time.monotonic() + _ARTIST_CATALOG_TTL_S, catalog)
+    _artist_catalogs.move_to_end(key)
+    while len(_artist_catalogs) > 16:
+        _artist_catalogs.popitem(last=False)
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", guid) or not 0 < len(name) <= 256:
+        return
+    registry = _load_artist_merge_bindings()
+    now = int(time.time())
+    registry.pop(key, None)
+    registry[key] = {
+        "guid": guid, "name": name, "expires": now + _ARTIST_MERGE_TTL,
+        "provider": {field: provider[field] for field in ("source", "platform", "artist_id")},
+    }
+    for old_key in list(registry):
+        if registry[old_key]["expires"] <= now:
+            registry.pop(old_key)
+    while len(registry) > _ARTIST_SEARCH_REGISTRY_MAX:
+        registry.pop(next(iter(registry)))
+    dailyrec._atomic_write_json(_ARTIST_MERGE_PATH, registry)
+
+
+async def _restore_artist_catalog(request: Request, user_guid: str, binding: dict) -> dict | None:
+    guid = binding["guid"]
+    entry = dict(binding["provider"], name=binding["name"])
+    card, local_page, online_page, detail = await asyncio.gather(
+        _artist_official_data(request, "/music/api/v1/artist/detail", {"guid": guid}),
+        _artist_local_page(request, guid, "track", 1),
+        _artist_online_page(request.app, entry, "tracks", 1, _ARTIST_CATALOG_PAGE_SIZE),
+        _native_artist_payload(entry),
+    )
+    if card.get("guid") != guid or not detail or not isinstance(local_page.get("list"), list):
+        return None
+    entry["name"] = detail["name"]
+    rows = online_page.get("rows")
+    trusted_ids = await _artist_public_evidence(card, local_page)
+    if not isinstance(rows, list) or not _artist_identity_proven(
+            card, entry, [row for row in local_page["list"] if isinstance(row, dict)],
+            _artist_track_infos(entry, rows), trusted_ids):
+        return None
+    catalog = await _build_artist_catalog(request, card, entry, local_page, online_page,
+                                          detail.get("trackCount"), trusted_ids)
+    if catalog is not None:
+        _remember_artist_catalog(user_guid, catalog)
+    return catalog
+
+
+async def _get_merged_artist_catalog(request: Request, guid: str) -> dict | None:
+    if not guid:
+        return None
+    bindings = _load_artist_merge_bindings()
+    if not (any(binding["guid"] == guid for binding in bindings.values())
+            or any(catalog["card"]["guid"] == guid for _, catalog in _artist_catalogs.values())):
+        return None
+    is_authed, user_guid, _ = await _probe_upstream_auth(request, get_upstream_client(request.app))
+    if not is_authed or not user_guid or user_guid == "shared":
+        return None
+    key = _artist_merge_key(user_guid, guid)
+    cached = _artist_catalogs.get(key)
+    if cached and cached[0] > time.monotonic() and _artist_provider(cached[1]["provider"]):
+        _artist_catalogs.move_to_end(key)
+        return cached[1]
+    binding = bindings.get(key)
+    if not binding or binding["expires"] <= time.time() or not _artist_provider(binding["provider"]):
+        return None
+    task = _artist_catalog_builders.get(key)
+    if task is None:
+        if len(_artist_catalog_builders) >= _ARTIST_POOL_MAX_BUILDERS:
+            return None
+        task = asyncio.create_task(_artist_optional(_restore_artist_catalog(request, user_guid, binding), 16.0, None))
+        _artist_catalog_builders[key] = task
+        task.add_done_callback(lambda finished: _artist_catalog_builders.pop(key, None))
+    try:
+        return await asyncio.shield(task)
+    except Exception as error:
+        # 合并视图恢复失败时退回官方数据，歌手详情、曲目与专辑列表不因此报错。
+        logger.warning("artist merged view unavailable: %s", type(error).__name__)
+        return None
+
+
+async def _artist_search_official(request: Request, current: list[dict],
+                                  total: int, start: int) -> list[dict] | None:
+    if start == 0 and len(current) == total:
+        rows = current
+    elif 0 < total <= 100:
+        params = [(key, value) for key, value in request.query_params.multi_items()
+                  if key not in ("page", "size")] + [("page", 1), ("size", 100)]
+        data = await _artist_official_data(request, request.url.path, params)
+        rows = data.get("list")
+        if data.get("total") != total or not isinstance(rows, list) or len(rows) != total:
+            return None
+    else:
+        return None
+    ids = {row.get("guid") for row in rows if isinstance(row, dict) and isinstance(row.get("guid"), str)}
+    return rows if "" not in ids and len(ids) == len(rows) else None
+
+
+async def _verify_artist_search(request: Request, user_guid: str, current: list[dict], total: int, start: int,
+                                candidates: list[tuple[dict, dict]], overlays: dict) -> set[tuple[str, str]]:
+    if not candidates or not total:
+        return set()
+    official = await _artist_search_official(request, current, total, start)
+    if not official:
+        return set()
+    local_names: dict[str, list[dict]] = {}
+    online_names = {localmatch.normalize_text(row["name"]) for row, _ in candidates}
+    for row in official:
+        name = localmatch.normalize_text(row.get("name") or "")
+        if name and name in online_names:
+            local_names.setdefault(name, []).append(row)
+    locals_to_check = [row for group in local_names.values() if len(group) <= 4 for row in group]
+    if not locals_to_check:
+        return set()
+    online_to_check = [(row, entry) for row, entry in candidates
+                       if 0 < len(local_names.get(localmatch.normalize_text(row["name"]), ())) <= 4]
+
+    async def sample_local(card):
+        data = await _artist_local_page(request, card["guid"], "track", 1)
+        return card["guid"], data
+
+    async def sample_online(row, entry):
+        data = await _artist_online_page(request.app, entry, "tracks", 1, _ARTIST_CATALOG_PAGE_SIZE)
+        return row["guid"], data
+
+    local_by_guid = dict(await asyncio.gather(*(sample_local(card) for card in locals_to_check)))
+    trusted_values = await asyncio.gather(*(
+        _trusted_artist_ids(card, local_by_guid[card["guid"]]) for card in locals_to_check
+    ))
+    trusted = {card["guid"]: ids for card, ids in zip(locals_to_check, trusted_values)}
+    online_by_guid = dict(await asyncio.gather(*(
+        sample_online(row, entry) for row, entry in online_to_check
+        if any(len(local_by_guid[card["guid"]].get("list") or []) >= 3
+               for card in local_names[localmatch.normalize_text(row["name"])])
+    )))
+    matches: dict[tuple[str, str], set[str]] = {}
+    verified: dict[tuple[tuple[str, str], str], list[tuple[dict, dict]]] = {}
+    failures: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for row, entry in online_to_check:
+        name = localmatch.normalize_text(row["name"])
+        identity = _artist_catalog_identity(entry)
+        sample = online_by_guid.get(row["guid"], {}).get("rows")
+        cards = local_names[name]
+        if any(not isinstance(local_by_guid[card["guid"]].get("list"), list) for card in cards):
+            failures.setdefault((name, identity[0]), set()).add(identity)
+            continue
+        if row["guid"] in online_by_guid and not isinstance(sample, list):
+            failures.setdefault((name, identity[0]), set()).add(identity)
+        infos = _artist_track_infos(entry, sample) if isinstance(sample, list) else []
+        for card in cards:
+            guid = card["guid"]
+            tracks = [track for track in local_by_guid[guid]["list"] if isinstance(track, dict)]
+            if identity in trusted[guid] or _artist_identity_proven(card, entry, tracks, infos):
+                matches.setdefault(identity, set()).add(guid)
+                verified.setdefault((identity, guid), []).append((row, entry))
+
+    by_local: dict[str, list[tuple[dict, dict]]] = {}
+    for identity, guid in sorted(_artist_verified_edges(matches)):
+        for row, entry in verified[identity, guid]:
+            if (identity in trusted[guid]
+                    or not failures.get((localmatch.normalize_text(row["name"]), identity[0]), set()) - {identity}):
+                by_local.setdefault(guid, []).append((row, entry))
+
+    async def build_local(card):
+        guid = card["guid"]
+        options = sorted(by_local[guid], key=lambda candidate: _artist_provider_rank(candidate[1]))
+        for row, entry in options:
+            reported = _artist_count(row.get("trackCount"))
+            first = online_by_guid.get(row["guid"])
+            if not first or not isinstance(first.get("rows"), list):
+                first = await _artist_online_page(request.app, entry, "tracks", 1, _ARTIST_CATALOG_PAGE_SIZE)
+            if entry["source"] == "lx" and not reported and first.get("complete") is not True:
+                detail = await _native_artist_payload(entry)
+                reported = _artist_count(detail.get("trackCount")) if detail else None
+            catalog = await _build_artist_catalog(
+                request, card, entry, local_by_guid[guid], first, reported, trusted[guid],
+            )
+            if catalog is not None:
+                return catalog, {_artist_catalog_identity(option) for _, option in options}
+        return None, set()
+
+    built = await asyncio.gather(*(build_local(card) for card in locals_to_check if card["guid"] in by_local))
+    hidden: set[tuple[str, str]] = set()
+    for catalog, identities in built:
+        if catalog is not None:
+            _remember_artist_catalog(user_guid, catalog)
+            card = catalog["card"]
+            overlays[card["guid"]] = {key: card[key] for key in ("trackCount", "albumCount")}
+            hidden.update(identities)
+    return hidden
+
+
+async def _prepare_artist_search(request: Request, user_guid: str, online: list[dict],
+                                 official: list[dict], total: int, start: int) -> tuple[list[dict], dict]:
+    candidates = []
+    for row in online:
+        entry = resolve_fake_artist(row["guid"])
+        if entry and _artist_provider(entry):
+            candidates.append((row, entry))
+
+    async def enrich_online(row, entry):
+        return await _artist_optional(_enrich_artist_card(request.app, row, entry), 5.0, row)
+
+    async def enrich_local(row):
+        guid = row["guid"]
+        body = await _artist_optional(_artist_local_page(request, guid, "track", 1, 1), 5.0, {})
+        return guid, _artist_count(body.get("total"))
+
+    merged_overlays: dict[str, dict] = {}
+
+    async def verify():
+        try:
+            return await _artist_optional(_verify_artist_search(request, user_guid, official, total, start,
+                                                               candidates, merged_overlays), 16.0, set())
+        except Exception as error:
+            # 核验出错只放弃本次合并，已取得的在线结果与本地曲目数照常返回。
+            logger.warning("artist identity verification skipped: %s", type(error).__name__)
+            return set()
+
+    enriched, local_counts, hidden = await asyncio.gather(
+        asyncio.gather(*(enrich_online(row, entry) for row, entry in candidates)),
+        asyncio.gather(*(enrich_local(row) for row in official[:10]
+                         if row.get("guid") and _artist_count(row.get("trackCount")) == 0)),
+        verify(),
+    )
+    by_identity: dict[tuple[str, str], tuple[dict, dict]] = {}
+    for row, (_, entry) in zip(enriched, candidates):
+        key = _artist_catalog_identity(entry)
+        if key in hidden:
+            continue
+        previous = by_identity.get(key)
+        if previous is None or (bool(row.get("trackCount")), -_artist_provider_rank(entry)) > (
+                bool(previous[0].get("trackCount")), -_artist_provider_rank(previous[1])):
+            by_identity[key] = row, entry
+    overlays = {guid: {"trackCount": count} for guid, count in local_counts if count is not None}
+    overlays.update(merged_overlays)
+    return [_artist_public_card(row) for row, _ in by_identity.values()], overlays
 
 
 def _pending_artist_native_id(entry: dict) -> str:
@@ -15556,7 +16956,8 @@ async def artist_detail(request: Request):
     ).strip()
     entry = resolve_fake_artist(raw_guid)
     if entry is None:
-        return await forward_to_upstream(request, get_upstream_client(request.app))
+        merged = await _merged_artist_response(request, raw_guid, "artist")
+        return merged if merged is not None else await forward_to_upstream(request, get_upstream_client(request.app))
     is_authed, _user_guid, auth_response = await _probe_upstream_auth(
         request, get_upstream_client(request.app))
     if not is_authed and auth_response is not None:
@@ -15567,7 +16968,8 @@ async def artist_detail(request: Request):
     if artist is None:
         return JSONResponse(content={"code": -1, "msg": "该音源暂不支持歌手详情", "data": None})
     artist["guid"] = fake_official_guid(entry["real_guid"])
-    return JSONResponse(content=disguise_client_json({"code": 0, "msg": "ok", "data": artist}))
+    artist = await _enrich_artist_card(request.app, artist, entry, detail=artist)
+    return JSONResponse(content=disguise_client_json({"code": 0, "msg": "ok", "data": _artist_public_card(artist)}))
 
 
 def _artist_page_envelope(request: Request, total: int, rows: list[dict]) -> dict:
@@ -15598,9 +17000,74 @@ def _netease_artist_track_info(row: dict, fallback_album: str = "", fallback_cov
         "album_id": str(row.get("album_id") or ""),
         "duration_s": (float(row.get("duration_ms") or 0) / 1000.0
                        if isinstance(row.get("duration_ms"), (int, float)) else 0.0),
+        "version": str(row.get("version") or ""),
         "ext": "flac" if row.get("has_sq") or row.get("sq") else "mp3",
         "cover_url": str(row.get("album_pic_url") or fallback_cover or ""),
     }
+
+
+def _artist_list_params(request: Request, max_size: int) -> tuple[int, int]:
+    try:
+        page = max(int(request.query_params.get("page") or 1), 1)
+        size = min(max(int(request.query_params.get("size") or 50), 1), max_size)
+        return page, size
+    except (TypeError, ValueError):
+        return 1, 50
+
+
+def _artist_online_track_cards(infos: list[dict]) -> list[dict]:
+    tracks = [dict(build_online_track(info), createdAt=0, updatedAt=0) for info in infos]
+    register_online_meta(tracks)
+    return tracks
+
+
+def _artist_scoped_sort(rows: list[dict], kind: str, raw_sort: str) -> list[dict]:
+    fields = ("createdAt",) if kind == "track" else ("newTrackAddedAt", "releaseYear", "title")
+    field = next((field for field in fields if field.lower() in raw_sort.lower()), None)
+    if field is None:
+        return rows
+    descending = "desc" in raw_sort.lower() or raw_sort.startswith("-")
+
+    def sort_key(row):
+        if field == "title":
+            return localmatch.title_key(row.get("name") or row.get("title") or "")
+        value = row.get(field)
+        if field == "releaseYear" and value is None:
+            value = row.get("originalReleaseYear")
+        if isinstance(value, (int, float)):
+            return f"{value:025.6f}"
+        return str(value or "")
+
+    return sorted(rows, key=sort_key, reverse=descending)
+
+
+async def _merged_artist_response(request: Request, guid: str, kind: str) -> Response | None:
+    catalog = await _get_merged_artist_catalog(request, guid)
+    if catalog is None:
+        return None
+    if kind == "artist":
+        detail = await _artist_official_data(request, "/music/api/v1/artist/detail", {"guid": guid})
+        card = catalog["card"]
+        if detail.get("guid") != guid or localmatch.normalize_text(detail.get("name") or "") != localmatch.normalize_text(card["name"]):
+            return None
+        payload = {"code": 0, "msg": "ok", "data": dict(
+            detail, trackCount=card["trackCount"], albumCount=card["albumCount"],
+        )}
+    else:
+        page, size = _artist_list_params(request, 200 if kind == "track" else 100)
+        local, online = catalog[kind]
+        sort = request.query_params.get("sort") or ""
+        local = _artist_scoped_sort(local, kind, sort)
+        if kind == "album" and "title" in sort.lower():
+            online = _artist_scoped_sort(online, kind, sort)
+        start = (page - 1) * size
+        end = start + size
+        online_page = online[max(0, start - len(local)):max(0, end - len(local))]
+        provider = catalog["provider"]
+        online_cards = (_artist_online_track_cards(online_page) if kind == "track"
+                        else _artist_online_album_cards(provider, online_page))
+        payload = _artist_page_envelope(request, len(local) + len(online), local[start:end] + online_cards)
+    return JSONResponse(content=disguise_client_json(payload))
 
 
 @app.api_route("/music/api/v1/track/artist-detail/list", methods=["GET", "HEAD"])
@@ -15614,7 +17081,8 @@ async def track_artist_detail_list(request: Request):
     ).strip()
     entry = resolve_fake_artist(raw_guid)
     if entry is None:
-        return await forward_to_upstream(request, get_upstream_client(request.app))
+        merged = await _merged_artist_response(request, raw_guid, "track")
+        return merged if merged is not None else await forward_to_upstream(request, get_upstream_client(request.app))
     is_authed, _user_guid, auth_response = await _probe_upstream_auth(
         request, get_upstream_client(request.app))
     if not is_authed and auth_response is not None:
@@ -15622,46 +17090,20 @@ async def track_artist_detail_list(request: Request):
     if entry.get("pending") and not await _verify_pending_artist(entry):
         return JSONResponse(content={"code": -1, "msg": "该音源暂无法确认歌手身份", "data": None})
     source = str(entry.get("source") or "")
-    platform = str(entry.get("platform") or "").lower()
-    artist_id = str(entry.get("artist_id") or "")
-    try:
-        page = max(int(request.query_params.get("page") or 1), 1)
-        max_size = 100 if source == "netease" else 200
-        size = min(max(int(request.query_params.get("size") or 50), 1), max_size)
-    except (TypeError, ValueError):
-        page, size = 1, 50
+    page, size = _artist_list_params(request, 100 if source == "netease" else 200)
     sort = str(request.query_params.get("sort") or "").lower()
     order = "time" if "createdat" in sort else "hot"
-    if source == "netease" and CONF.get("netease_enabled") and _netease_runtime_usable():
-        body = await _artist_source_payload(
-            get_netease_client(request.app),
-            f"/api/v1/artist/{artist_id}/tracks",
-            {"page": page, "limit": size, "offset": (page - 1) * size, "order": order}, 20.0,
-        )
-    elif source == "lx" and platform in _lx_catalog_platforms():
-        body = await _artist_source_payload(
-            get_lx_client(request.app),
-            "/api/v1/catalog/artist/tracks",
-            {"source": platform, "id": artist_id, "page": page, "limit": size, "order": order}, 25.0,
-        )
-    else:
+    if not _artist_provider(entry):
         return JSONResponse(content={"code": -1, "msg": "该音源暂不支持歌手歌曲", "data": None})
-    rows = body.get("data" if source == "netease" else "items")
+    body = await _artist_online_page(request.app, entry, "tracks", page, size, order)
+    rows = body.get("rows")
     if not isinstance(rows, list):
         return JSONResponse(content={"code": -1, "msg": "歌手歌曲获取失败", "data": None})
-    if source == "netease":
-        infos = [info for row in rows if isinstance(row, dict)
-                 for info in [_netease_artist_track_info(row)] if info]
-    else:
-        infos = [row for row in rows if isinstance(row, dict)]
+    infos = _artist_track_infos(entry, rows)
     total = body.get("total")
     if type(total) is not int or total < len(infos):
         total = len(infos)
-    tracks = [
-        dict(build_online_track(info), createdAt=0, updatedAt=0)
-        for info in infos
-    ]
-    register_online_meta(tracks)
+    tracks = _artist_online_track_cards(infos)
     return JSONResponse(content=disguise_client_json(_artist_page_envelope(request, total, tracks)))
 
 
@@ -15727,38 +17169,30 @@ async def album_artist_detail_list(request: Request):
     ).strip()
     entry = resolve_fake_artist(raw_guid)
     if entry is None:
-        return await forward_to_upstream(request, get_upstream_client(request.app))
+        merged = await _merged_artist_response(request, raw_guid, "album")
+        return merged if merged is not None else await forward_to_upstream(request, get_upstream_client(request.app))
     is_authed, _user_guid, auth_response = await _probe_upstream_auth(
         request, get_upstream_client(request.app))
     if not is_authed and auth_response is not None:
         return auth_response
     if entry.get("pending") and not await _verify_pending_artist(entry):
         return JSONResponse(content={"code": -1, "msg": "该音源暂无法确认歌手身份", "data": None})
-    source = str(entry.get("source") or "")
-    platform = str(entry.get("platform") or "").lower()
-    artist_id = str(entry.get("artist_id") or "")
-    try:
-        page = max(int(request.query_params.get("page") or 1), 1)
-        size = min(max(int(request.query_params.get("size") or 50), 1), 100)
-    except (TypeError, ValueError):
-        page, size = 1, 50
-    if source == "netease" and CONF.get("netease_enabled") and _netease_runtime_usable():
-        body = await _artist_source_payload(
-            get_netease_client(request.app),
-            f"/api/v1/artist/{artist_id}/albums",
-            {"page": page, "limit": size, "offset": (page - 1) * size}, 15.0,
-        )
-    elif source == "lx" and platform in _lx_catalog_platforms():
-        body = await _artist_source_payload(
-            get_lx_client(request.app),
-            "/api/v1/catalog/artist/albums",
-            {"source": platform, "id": artist_id, "page": page, "limit": size}, 15.0,
-        )
-    else:
+    page, size = _artist_list_params(request, 100)
+    if not _artist_provider(entry):
         return JSONResponse(content={"code": -1, "msg": "该音源暂不支持歌手专辑", "data": None})
-    rows = body.get("data" if source == "netease" else "items")
+    body = await _artist_online_page(request.app, entry, "albums", page, size)
+    rows = body.get("rows")
     if not isinstance(rows, list):
         return JSONResponse(content={"code": -1, "msg": "歌手专辑获取失败", "data": None})
+    albums = _artist_online_album_cards(entry, rows)
+    total = body.get("total")
+    if type(total) is not int or total < len(albums):
+        total = len(albums)
+    return JSONResponse(content=disguise_client_json(_artist_page_envelope(request, total, albums)))
+
+
+def _artist_online_album_cards(entry: dict, rows: list) -> list[dict]:
+    source, platform = entry["source"], entry["platform"]
     albums: list[dict] = []
     for row in rows:
         if not isinstance(row, dict):
@@ -15778,7 +17212,8 @@ async def album_artist_detail_list(request: Request):
             item = {"source": "lx", "lx_source": platform_id, "artist": artist_name,
                     "artist_id": str(row.get("artist_id") or ""), "cover_url": str(row.get("pic_url") or "")}
             register_fake_album(anchor, name, item, album_id=album_id, persist=True)
-            album = _album_list_obj(f"{anchor}:album", name, artist_name, anchor, row.get("track_count") or 0)
+            album = _album_list_obj(f"{anchor}:album", name, artist_name, anchor,
+                                    _artist_count(row.get("track_count")) or 0)
             if item["artist_id"] and artist_name:
                 artist_fake = register_fake_artist(
                     artist_real_guid("lx", platform_id, item["artist_id"]),
@@ -15786,10 +17221,7 @@ async def album_artist_detail_list(request: Request):
                 )
                 album["artists"] = [{"guid": artist_fake, "name": artist_name, "coverId": None}]
             albums.append(album)
-    total = body.get("total")
-    if type(total) is not int or total < len(albums):
-        total = len(albums)
-    return JSONResponse(content=disguise_client_json(_artist_page_envelope(request, total, albums)))
+    return albums
 
 
 def _normalize_netease_album_row(row: dict) -> "tuple[str, str, str, str, list] | None":
