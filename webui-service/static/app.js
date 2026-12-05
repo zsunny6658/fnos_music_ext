@@ -418,7 +418,7 @@ function switchPage(page) {
   $$(".page").forEach((el) => el.classList.toggle("active", el.id === "page-" + page));
   $$("[data-page]").forEach((el) => el.classList.toggle("active", el.dataset.page === page));
 
-  const isStorageSub = page === "tee" || page === "dirs";
+  const isStorageSub = page === "tee" || page === "dirs" || page === "localscrape";
   const isAdvancedSub = page === "llm" || page === "lx" || page === "search";
   const isExperimentalSub = page === "exp-direct" || page === "exp-musicdl-search" || page === "exp-layout" || page === "exp-cleanup";
 
@@ -447,6 +447,7 @@ function switchPage(page) {
   }
 
   if (page === "about") loadAbout().catch((exc) => { $("#about-logs").textContent = "加载失败：" + exc.message; });
+  if (page === "localscrape") loadLocalScrapePreview().catch((exc) => { setLocalScrapeScanStatus("扫描失败：" + exc.message); });
 }
 
 $$("[data-page]").forEach((btn) => btn.addEventListener("click", () => switchPage(btn.dataset.page)));
@@ -4746,6 +4747,202 @@ function maintenanceSucceeded(response) {
   return Boolean(response) && response.ok === true;
 }
 
+// ---------------------------------------------------------------- 本地刮削 --
+// 业务 /music/api/v1/local-scrape 经 webui /api/local-scrape 透传（unix socket）。
+let localScrapeRunning = false;
+let localScrapeAbort = null;
+const LOCAL_SCRAPE_HISTORY_KEY = "fnmusic_ext_local_scrape_history";
+const localScrapeHistory = [];
+let localScrapeScanned = false;
+
+function setLocalScrapeScanStatus(msg) {
+  const el = $("#localscrape-scan-status");
+  if (el) el.textContent = msg || "";
+}
+function setLocalScrapeStatus(msg, isError) {
+  const el = $("#localscrape-status");
+  if (el) {
+    el.textContent = msg || "";
+    el.classList.toggle("error", Boolean(isError));
+  }
+}
+function setLocalScrapeRunning(running) {
+  localScrapeRunning = running;
+  const start = $("#localscrape-start");
+  const stop = $("#localscrape-stop");
+  const scan = $("#localscrape-scan");
+  if (start) start.disabled = running;
+  if (scan) scan.disabled = running;
+  if (stop) stop.hidden = !running;
+  if (running) {
+    const p = $("#localscrape-progress");
+    if (p) { p.hidden = false; p.textContent = "刮削进行中…请保持页面打开，完成后自动展示结果。"; }
+  } else {
+    const p = $("#localscrape-progress");
+    if (p) p.hidden = true;
+  }
+}
+
+async function loadLocalScrapePreview() {
+  const scanBtn = $("#localscrape-scan");
+  if (scanBtn) scanBtn.disabled = true;
+  setLocalScrapeScanStatus("正在扫描曲库…");
+  try {
+    const resp = await api("/api/local-scrape/preview", undefined, 120000);
+    const data = resp && resp.data;
+    if (!resp || resp.code !== 0 || !data) throw new Error((resp && resp.msg) || "预览响应无效");
+    localScrapeScanned = true;
+    renderLocalScrapePreview(data);
+    setLocalScrapeScanStatus("");
+  } finally {
+    if (scanBtn) scanBtn.disabled = localScrapeRunning;
+  }
+}
+
+function renderLocalScrapePreview(data) {
+  const rootEl = $("#localscrape-root");
+  if (rootEl) rootEl.textContent = "曲库： " + (data.root || "（未知）");
+  const stats = $("#localscrape-stats");
+  if (!stats) return;
+  stats.hidden = false;
+  const set = (id, val) => { const el = $(id); if (el) el.textContent = String(val ?? "-"); };
+  set("#localscrape-total", data.scanned);
+  set("#localscrape-already", data.already_scraped);
+  set("#localscrape-pending", data.pending);
+  const startBtn = $("#localscrape-start");
+  if (startBtn) startBtn.disabled = localScrapeRunning || data.pending <= 0;
+}
+
+async function startLocalScrape() {
+  if (localScrapeRunning) return;
+  if (!localScrapeScanned) {
+    try { await loadLocalScrapePreview(); } catch (_) { /* 继续，服务端会探测目录 */ }
+  }
+  const limitRaw = Number(($("#localscrape-limit") || {}).value || 50);
+  const limit = Math.max(1, Math.min(500, Math.floor(limitRaw) || 50));
+  const resultCard = $("#localscrape-result-card");
+  if (resultCard) resultCard.hidden = true;
+  setLocalScrapeStatus("");
+  setLocalScrapeRunning(true);
+  const controller = new AbortController();
+  localScrapeAbort = controller;
+  try {
+    const resp = await api("/api/local-scrape", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ limit }),
+      signal: controller.signal,
+    }, 0);
+    if (!resp || resp.code !== 0 || !resp.data) {
+      throw new Error((resp && resp.msg) || "刮削响应无效");
+    }
+    renderLocalScrapeResult(resp.data);
+    setLocalScrapeStatus("本批完成。");
+    // 刮削后自动刷新待刮削统计
+    loadLocalScrapePreview().catch(() => {});
+  } catch (exc) {
+    if (exc && exc.name === "AbortError") {
+      setLocalScrapeStatus("已停止等待（后端当前批会继续跑完，稍后重新扫描查看结果）。");
+    } else {
+      setLocalScrapeStatus("刮削失败：" + (exc && exc.message ? exc.message : exc), true);
+    }
+  } finally {
+    localScrapeAbort = null;
+    setLocalScrapeRunning(false);
+  }
+}
+
+function stopLocalScrapeWait() {
+  if (localScrapeAbort) localScrapeAbort.abort();
+}
+
+function renderLocalScrapeResult(data) {
+  const card = $("#localscrape-result-card");
+  if (!card) return;
+  card.hidden = false;
+  const summary = $("#localscrape-result-summary");
+  if (summary) {
+    summary.textContent = `扫描 ${data.scanned} 个文件 · 已刮削跳过 ${data.already_scraped} · 本批尝试 ${data.attempted} · 成功 ${data.scraped} · 失败 ${data.failed}`;
+  }
+  const results = Array.isArray(data.results) ? data.results : [];
+  const ok = results.filter((r) => r && (r.status === "scraped" || r.status === "already"));
+  const bad = results.filter((r) => r && r.status !== "scraped" && r.status !== "already");
+
+  const okWrap = $("#localscrape-ok-wrap");
+  if (okWrap) {
+    okWrap.hidden = ok.length === 0;
+    const tbody = okWrap.querySelector("tbody");
+    if (tbody) {
+      tbody.innerHTML = ok.map((r) => {
+        const coverMark = r.cover ? "✓" : (r.status === "already" ? "已有" : "—");
+        const statusText = r.status === "scraped" ? "已刮削" : "已刮削(跳过)";
+        const name = r.title || r.artist || (r.path || "").split(/[\\/]/).pop() || "";
+        return `<tr><td>${escapeHtml(name)}</td><td>${escapeHtml(r.artist || "")}</td><td>${escapeHtml(r.album || "")}</td><td>${escapeHtml(coverMark)}</td><td>${escapeHtml(statusText)}</td></tr>`;
+      }).join("");
+    }
+  }
+  const failWrap = $("#localscrape-fail-wrap");
+  if (failWrap) {
+    failWrap.hidden = bad.length === 0;
+    const tbody = failWrap.querySelector("tbody");
+    if (tbody) {
+      const reasonText = (r) => {
+        if (r.status === "skip") return r.reason || "跳过";
+        return r.status || "失败";
+      };
+      tbody.innerHTML = bad.map((r) => {
+        const file = (r.path || "").split(/[\\/]/).pop() || "";
+        return `<tr><td>${escapeHtml(file)}</td><td>${escapeHtml(reasonText(r))}</td></tr>`;
+      }).join("");
+    }
+  }
+  pushLocalScrapeHistory(data);
+  renderLocalScrapeHistory();
+}
+
+function pushLocalScrapeHistory(data) {
+  localScrapeHistory.unshift({
+    ts: Date.now(),
+    scanned: data.scanned,
+    already: data.already_scraped,
+    attempted: data.attempted,
+    scraped: data.scraped,
+    failed: data.failed,
+  });
+  if (localScrapeHistory.length > 20) localScrapeHistory.length = 20;
+  try { localStorage.setItem(LOCAL_SCRAPE_HISTORY_KEY, JSON.stringify(localScrapeHistory)); } catch (_) {}
+}
+
+function renderLocalScrapeHistory() {
+  const card = $("#localscrape-history-card");
+  const box = $("#localscrape-history");
+  if (!card || !box) return;
+  card.hidden = localScrapeHistory.length === 0;
+  if (localScrapeHistory.length === 0) return;
+  box.innerHTML = localScrapeHistory.map((h) => {
+    const d = new Date(h.ts);
+    const time = `${d.getHours().toString().padStart(2, "0")}:${d.getMinutes().toString().padStart(2, "0")}:${d.getSeconds().toString().padStart(2, "0")}`;
+    return `<div class="hint">${escapeHtml(time)} · 扫描 ${h.scanned} · 成功 ${h.scraped} · 失败 ${h.failed}</div>`;
+  }).join("");
+}
+
+function initLocalScrapePage() {
+  const scanBtn = $("#localscrape-scan");
+  const startBtn = $("#localscrape-start");
+  const stopBtn = $("#localscrape-stop");
+  if (scanBtn) scanBtn.addEventListener("click", () => loadLocalScrapePreview().catch((e) => setLocalScrapeScanStatus("扫描失败：" + e.message)));
+  if (startBtn) startBtn.addEventListener("click", () => startLocalScrape().catch(() => {}));
+  if (stopBtn) stopBtn.addEventListener("click", stopLocalScrapeWait);
+  try {
+    const saved = JSON.parse(localStorage.getItem(LOCAL_SCRAPE_HISTORY_KEY) || "[]");
+    if (Array.isArray(saved)) {
+      localScrapeHistory.length = 0;
+      localScrapeHistory.push(...saved.slice(0, 20));
+      renderLocalScrapeHistory();
+    }
+  } catch (_) {}
+}
+
 async function testScanAdmin() {
   const status = $("#scan-admin-status");
   if (!status) return;
@@ -5029,6 +5226,7 @@ $("#organize-modal").addEventListener("click", (ev) => {
   await loadConfig();
   await loadStatus();
   await loadOrganizeStatus();
+  initLocalScrapePage();
   checkActiveSelfUpdateJob().catch(() => {});  // 恢复可能仍在执行的自更新任务
   checkUpdate();  // 进页面即查（后端 TTL 缓存兜住 GitHub 限额），不阻塞启动
   await loadPlatforms(false);  // 页面加载不自动拉起预览进程，等用户点选音源

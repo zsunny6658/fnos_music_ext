@@ -106,6 +106,9 @@ ENV_PATH = Path(CONF["repo_dir"]) / ".env"
 
 MAINTENANCE_SOCKET = "/run/fnmusic-ext/maintenance.sock"
 
+# 业务入口 socket（proxy 主服务；本地刮削等 /music/api 端点在这里）
+BUSINESS_SOCKET = "/var/run/trim_music.socket"
+
 async def _try_maintenance_socket(method: str, path: str, body: dict | None = None,
                                  *, timeout: float = 35.0) -> dict | JSONResponse | None:
     """Try to call the host maintenance socket directly (for direct-mode access).
@@ -130,6 +133,34 @@ async def _try_maintenance_socket(method: str, path: str, body: dict | None = No
     except Exception:  # noqa: BLE001
         pass
     return None
+
+
+async def _try_business_socket(method: str, path: str, body: dict | None = None,
+                               *, timeout: float = 600.0) -> dict | JSONResponse | None:
+    """调用业务入口 socket（proxy 主服务）上的 /music/api 端点。
+
+    本地刮削耗时（每文件 1-3 个 MB 请求，限速 ~1 req/s），timeout 放宽到 600s。
+    返回 JSON on success；socket 不可用时返回 None（调用方降级 501）。
+    业务响应为 {code, msg, data}，原样透传，由前端解析。
+    """
+    if not os.path.exists(BUSINESS_SOCKET):
+        return None
+    try:
+        transport = httpx.AsyncHTTPTransport(uds=BUSINESS_SOCKET)
+        async with httpx.AsyncClient(transport=transport, base_url="http://unix", timeout=timeout) as client:
+            if method == "GET":
+                resp = await client.get(path)
+            else:
+                resp = await client.post(path, json=body or {})
+            payload = _resp_json(resp)
+            if 200 <= resp.status_code < 300:
+                return payload
+            return JSONResponse(content=payload, status_code=resp.status_code)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 VERSION_PATH = Path(CONF["repo_dir"]) / "VERSION"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -2882,6 +2913,28 @@ async def netease_qr(unikey: str = Query(...)):
     buf = io.BytesIO()
     img.save(buf)
     return Response(content=buf.getvalue(), media_type="image/svg+xml")
+
+
+@app.get("/api/local-scrape/preview")
+async def api_local_scrape_preview():
+    """待刮削文件预览：只扫描不刮削。透传业务 /music/api/v1/local-scrape/preview。"""
+    result = await _try_business_socket("GET", "/music/api/v1/local-scrape/preview")
+    if result is not None:
+        return result
+    raise HTTPException(status_code=501, detail="业务服务不可用（proxy socket 未就绪）")
+
+
+@app.post("/api/local-scrape")
+async def api_local_scrape(request: Request):
+    """启动本地刮削。透传业务 /music/api/v1/local-scrape（root/album/limit）。"""
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    result = await _try_business_socket("POST", "/music/api/v1/local-scrape", body)
+    if result is not None:
+        return result
+    raise HTTPException(status_code=501, detail="业务服务不可用（proxy socket 未就绪）")
 
 
 @app.post("/api/fs-check")

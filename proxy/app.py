@@ -18079,6 +18079,70 @@ async def shared_library_change(request: Request):
     return JSONResponse(content=envelope, headers=headers)
 
 
+@app.post("/music/api/v1/local-scrape")
+async def local_music_scrape(request: Request):
+    """本地音乐刮削：识别飞牛音乐已刮削的本地文件，对未刮削的按飞牛音乐
+    刮削格式补全（mutagen 写 title/artist/album 标签 + 内嵌封面 + 保留同名 .lrc）。
+
+    请求体（可选 JSON）：
+      root  : 曲库目录，默认自动探测（detect_library_dir → shared_library.path）
+      album : 可选，专辑名限定（如“叶惠美”），未刮削文件用此专辑名做 MB release 限定
+      limit : 单批最多刮削的未刮削文件数，默认 50（防长任务挂起；增量续跑）
+    响应 data: {root, scanned, already_scraped, attempted, scraped, failed, results[]}
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    root = str(body.get("root") or "").strip()
+    if not root:
+        root = detect_library_dir()
+    try:
+        limit = int(body.get("limit") or 50)
+    except (TypeError, ValueError):
+        limit = 50
+    if limit < 0:
+        limit = 0
+    album = str(body.get("album") or "").strip() or None
+    if not os.path.isdir(root):
+        return JSONResponse(
+            content={"code": -1, "msg": f"曲库目录不存在: {root}", "data": None}
+        )
+    try:
+        from . import localscrape
+    except ImportError:
+        import localscrape
+    stats = await localscrape.scrape_library(root, album=album, limit=limit)
+    return JSONResponse(content={"code": 0, "msg": "", "data": stats})
+
+
+@app.get("/music/api/v1/local-scrape/preview")
+def local_music_scrape_preview():
+    """待刮削预览：只扫描不刮削，返回 {root, scanned, already_scraped, pending}。
+
+    GET（无请求体）。同步扫描（os.walk + 标签读取），FastAPI 自动跑线程池，
+    避免阻塞事件循环；曲库大时前端应显示“扫描中”。
+    """
+    root = detect_library_dir()
+    if not os.path.isdir(root):
+        return JSONResponse(
+            content={"code": -1, "msg": f"曲库目录不存在: {root}", "data": None}
+        )
+    try:
+        from . import localscrape
+    except ImportError:
+        import localscrape
+    scraped, unscraped = localscrape.scan_library(root)
+    return JSONResponse(content={"code": 0, "msg": "", "data": {
+        "root": root,
+        "scanned": len(scraped) + len(unscraped),
+        "already_scraped": len(scraped),
+        "pending": len(unscraped),
+    }})
+
+
 # 官方端点取证：未拦截路径 -> 转发次数（仅内存，重启清零；用于首见告警与采样）
 _FORWARDED_PATH_STATS: dict[str, int] = {}
 
