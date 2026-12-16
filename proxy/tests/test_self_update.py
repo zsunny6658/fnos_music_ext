@@ -43,7 +43,7 @@ def test_resolve_target_uses_github_and_ignores_gitee_attachments():
         "assets": [
             {
                 "name": "fnmusic-ext-2.12.4-0.fpk",
-                "browser_download_url": "https://github.com/javycoder/fnos_music_ext/releases/download/v2.12.4/fnmusic-ext-2.12.4-0.fpk",
+                "browser_download_url": "https://github.com/zsunny6658/fnos_music_ext/releases/download/v2.12.4/fnmusic-ext-2.12.4-0.fpk",
                 "size": 5000,
                 "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             }
@@ -75,7 +75,7 @@ def test_resolve_target_uses_github_and_ignores_gitee_attachments():
     assert snap.source == "github"
     assert len(snap.candidates) == 1
     assert snap.candidates[0]["source"] == "github"
-    assert snap.download_url.startswith("https://github.com/javycoder/fnos_music_ext/releases/download/")
+    assert snap.download_url.startswith("https://github.com/zsunny6658/fnos_music_ext/releases/download/")
     assert snap.sha256 == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 
@@ -87,7 +87,7 @@ def test_resolve_target_fallback_github_when_gitee_has_no_fpk():
         "assets": [
             {
                 "name": "fnmusic-ext-2.12.4-0.fpk",
-                "browser_download_url": "https://github.com/javycoder/fnos_music_ext/releases/download/v2.12.4/fnmusic-ext-2.12.4-0.fpk",
+                "browser_download_url": "https://github.com/zsunny6658/fnos_music_ext/releases/download/v2.12.4/fnmusic-ext-2.12.4-0.fpk",
                 "size": 5000,
                 "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             }
@@ -123,7 +123,7 @@ def test_download_and_verify_success_and_sha_mismatch(tmp_path):
     bad_sha = "0" * 64
 
     candidate = {
-        "download_url": "https://github.com/javycoder/fnos_music_ext/releases/download/v2.12.4/test.fpk",
+        "download_url": "https://github.com/zsunny6658/fnos_music_ext/releases/download/v2.12.4/test.fpk",
         "size": len(content),
         "sha256": correct_sha,
     }
@@ -134,7 +134,7 @@ def test_download_and_verify_success_and_sha_mismatch(tmp_path):
         install_version="2.12.4-0",
         architecture="amd64",
         asset_name="test.fpk",
-        download_url="https://github.com/javycoder/fnos_music_ext/releases/download/v2.12.4/test.fpk",
+        download_url="https://github.com/zsunny6658/fnos_music_ext/releases/download/v2.12.4/test.fpk",
         size=len(content),
         sha256=correct_sha,
         sha256_url="",
@@ -193,7 +193,7 @@ def test_download_and_verify_success_and_sha_mismatch(tmp_path):
 def test_download_uses_trusted_sidecar_only_when_direct_digest_is_unusable(tmp_path, case):
     content = b"test FPK"
     asset = "fnmusic-ext-2.12.4-0.fpk"
-    url = f"https://github.com/javycoder/fnos_music_ext/releases/download/v2.12.4/{asset}"
+    url = f"https://github.com/zsunny6658/fnos_music_ext/releases/download/v2.12.4/{asset}"
     sha256 = hashlib.sha256(content).hexdigest()
     direct_digest = "0" * 64 if case == "direct_mismatch" else "malformed"
     release = {
