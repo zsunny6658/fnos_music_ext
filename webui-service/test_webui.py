@@ -3561,7 +3561,8 @@ def test_version_newer():
     assert webui._version_newer("v2.9.0", "2.8.3")      # tag 的 v 前缀
     assert webui._version_newer("2.9.0", "2.8.0e")      # 存量迭代安装可被正式版命中
     assert webui._version_newer("2.11.0", "2.11.0a")
-    assert webui._version_newer("2.11.0", "2.11.0-0")
+    # fork 语义：数字修订 -0/-1（如 3.4.1-1）不算预发布，同基础版本不误报更新
+    assert not webui._version_newer("2.11.0", "2.11.0-0")
     assert not webui._version_newer("2.10.2", "2.11.0a")
     # 正式发布只有纯数字版本号：带字母尾巴的迭代预发布不检测
     assert not webui._version_newer("2.8.0a", "2.8.0")
@@ -3613,7 +3614,7 @@ def test_update_check_gitee_fallback_on_403(env_file, update_cache_clean):
     assert rj["has_update"] is True
     assert rj["latest"]["version"] == "2.9.0"
     # gitee 响应无 html_url/published_at：按 tag 构造发行版页，时间取 created_at
-    assert rj["latest"]["html_url"] == "https://gitee.com/javycoder/fnos_music_ext/releases/tag/v2.9.0"
+    assert rj["latest"]["html_url"] == "https://gitee.com/zsunny6658/fnos_music_ext/releases/tag/v2.9.0"
     assert rj["latest"]["published_at"] == "2026-10-11T08:00:00+08:00"
     assert calls == [webui.UPDATE_SOURCES[0]["api"], webui.UPDATE_SOURCES[1]["api"]]
 
